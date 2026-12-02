@@ -1,6 +1,7 @@
 const state = {
   selectedDate: "",
   events: [],
+  selectedIds: new Set(),
   taxonomy: { category_groups: [], directions: [] },
   categoryLookup: {},
   directionLookup: {},
@@ -16,6 +17,294 @@ const state = {
   activeTab: "overview",
   toastTimer: null,
 };
+
+let vaultABPlayer = null;
+let drawerABPlayer = null;
+
+function formatClock(sec) {
+  const s = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(Math.floor(s % 60)).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function calcTriggerOffsetSec(ev) {
+  if (!ev || !ev.raw_evidence) return 0;
+  const tStart = new Date(ev.raw_evidence.start_time).getTime();
+  const tTrig = new Date(ev.raw_evidence.trigger_time).getTime();
+  const dur = ev.algo_metrics ? Number(ev.algo_metrics.duration_sec) || 0 : 0;
+  if (Number.isNaN(tStart) || Number.isNaN(tTrig)) return 0;
+  return Math.max(0, Math.min(dur || 9999, (tTrig - tStart) / 1000));
+}
+
+function createSeamlessABPlayer(cfg) {
+  const tracks = {
+    desensitized: $(cfg.desensTrackId),
+    raw: $(cfg.rawTrackId),
+  };
+  const playBtn = $(cfg.playBtnId);
+  const scrubber = $(cfg.scrubberId);
+  const timeEl = $(cfg.timeId);
+  const jumpBtn = $(cfg.jumpBtnId);
+  const speedBtn = $(cfg.speedBtnId);
+  const desensBtn = $(cfg.desensBtnId);
+  const rawBtn = $(cfg.rawBtnId);
+  const hintEl = $(cfg.hintId);
+  const canvas = $(cfg.canvasId);
+
+  const SPEEDS = [1.0, 1.5, 2.0];
+  let speedIdx = 0;
+  let activeMode = "desensitized";
+  let currentEventId = null;
+  let loadedForEvent = { desensitized: null, raw: null };
+  let durationSec = 0;
+  let triggerOffsetSec = 0;
+  let currentSec = 0;
+  let pendingSwitchId = 0;
+  let isScrubbing = false;
+
+  const getActiveTrack = () => tracks[activeMode];
+
+  const getEffectiveDuration = () => {
+    const tr = getActiveTrack();
+    if (tr.duration && Number.isFinite(tr.duration) && tr.duration > 0) return tr.duration;
+    const wf = cfg.getWf();
+    if (wf && wf.duration_sec > 0) return wf.duration_sec;
+    return durationSec;
+  };
+
+  const renderTransport = () => {
+    const tr = getActiveTrack();
+    const dur = getEffectiveDuration();
+    const t = Number.isFinite(tr.currentTime) && tr.readyState >= 1 ? tr.currentTime : currentSec;
+    currentSec = t;
+    const ratio = dur > 0 ? Math.max(0, Math.min(1, t / dur)) : 0;
+    if (!isScrubbing) scrubber.value = String(Math.round(ratio * 1000));
+    timeEl.textContent = `${formatClock(t)} / ${formatClock(dur)}`;
+    playBtn.textContent = tr.paused ? "▶" : "❚❚";
+    cfg.setRatio(ratio);
+    const wf = cfg.getWf();
+    if (wf) drawWaveform(cfg.canvasId, wf, ratio);
+  };
+
+  const updateModeButtons = (mode, loadingNote = "") => {
+    desensBtn.className = "mini-seg-btn" + (mode === "desensitized" ? " active" : "");
+    rawBtn.className = "mini-seg-btn" + (mode === "raw" ? " active warn-active" : "");
+    if (loadingNote) {
+      hintEl.textContent = loadingNote;
+      return;
+    }
+    hintEl.textContent =
+      mode === "raw"
+        ? cfg.rawHint
+        : cfg.desensHint;
+  };
+
+  const buildUrl = (eventId, mode) => {
+    const q = mode === "raw" ? "mode=raw" : "mode=desensitized&normalize=true&enhance_bass=true";
+    return `/api/events/${encodeURIComponent(eventId)}/audio?${q}`;
+  };
+
+  const pauseAll = () => {
+    tracks.desensitized.pause();
+    tracks.raw.pause();
+    playBtn.textContent = "▶";
+  };
+
+  const loadEvent = (eventId, estDurationSec, trigOffsetSec) => {
+    pendingSwitchId += 1;
+    pauseAll();
+    currentEventId = eventId;
+    durationSec = estDurationSec || 0;
+    triggerOffsetSec = trigOffsetSec || 0;
+    currentSec = 0;
+    activeMode = "desensitized";
+    loadedForEvent = { desensitized: eventId, raw: null };
+
+    tracks.raw.removeAttribute("src");
+    tracks.raw.load();
+    tracks.desensitized.src = buildUrl(eventId, "desensitized");
+    tracks.desensitized.playbackRate = SPEEDS[speedIdx];
+    tracks.desensitized.load();
+
+    updateModeButtons("desensitized");
+    scrubber.value = "0";
+    timeEl.textContent = `00:00 / ${formatClock(durationSec)}`;
+    jumpBtn.disabled = triggerOffsetSec <= 0.5;
+    jumpBtn.title = triggerOffsetSec > 0.5
+      ? `跳过前段预录，直达触发点 (${Math.max(0, triggerOffsetSec - 1.5).toFixed(1)}s)`
+      : "触发点位于开头";
+  };
+
+  const seekSeconds = (targetSec) => {
+    const dur = getEffectiveDuration();
+    const clamped = Math.max(0, Math.min(dur > 0 ? dur - 0.05 : targetSec, targetSec));
+    currentSec = clamped;
+    const tr = getActiveTrack();
+    const apply = () => {
+      try {
+        tr.currentTime = clamped;
+      } catch {
+        // Ignore out-of-range before metadata
+      }
+      renderTransport();
+    };
+    if (tr.readyState >= 1) apply();
+    else {
+      tr.addEventListener("loadedmetadata", apply, { once: true });
+      tr.load();
+    }
+  };
+
+  const setMode = (nextMode) => {
+    const targetMode = nextMode === "raw" ? "raw" : "desensitized";
+    if (!currentEventId) return;
+    if (targetMode === activeMode) {
+      updateModeButtons(targetMode);
+      return;
+    }
+
+    const switchToken = ++pendingSwitchId;
+    const fromTrack = tracks[activeMode];
+    const toTrack = tracks[targetMode];
+    const wasPlaying = !fromTrack.paused;
+    const rate = SPEEDS[speedIdx];
+
+    const performHandoff = () => {
+      if (switchToken !== pendingSwitchId) return;
+      const liveTime = Number.isFinite(fromTrack.currentTime) ? fromTrack.currentTime : currentSec;
+      const dur = toTrack.duration && Number.isFinite(toTrack.duration) ? toTrack.duration : getEffectiveDuration();
+      const syncedTime = dur > 0 ? Math.max(0, Math.min(dur - 0.05, liveTime)) : liveTime;
+      toTrack.playbackRate = rate;
+      try {
+        toTrack.currentTime = syncedTime;
+      } catch {
+        // Best-effort sync
+      }
+      activeMode = targetMode;
+      currentSec = syncedTime;
+      if (wasPlaying) {
+        const p = toTrack.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
+      fromTrack.pause();
+      updateModeButtons(targetMode);
+      renderTransport();
+    };
+
+    if (loadedForEvent[targetMode] === currentEventId && toTrack.readyState >= 2) {
+      performHandoff();
+      return;
+    }
+
+    updateModeButtons(targetMode, targetMode === "raw" ? "正在缓冲本地原件（保持当前进度无缝衔接）..." : "正在切回脱敏副本...");
+    loadedForEvent[targetMode] = currentEventId;
+    toTrack.src = buildUrl(currentEventId, targetMode);
+    toTrack.playbackRate = rate;
+    toTrack.addEventListener("canplay", performHandoff, { once: true });
+    toTrack.addEventListener(
+      "error",
+      () => {
+        if (switchToken !== pendingSwitchId) return;
+        loadedForEvent[targetMode] = null;
+        updateModeButtons(activeMode);
+        showToast("切换音频轨道失败，请重试", "error");
+      },
+      { once: true }
+    );
+    toTrack.load();
+  };
+
+  const togglePlay = () => {
+    if (!currentEventId) return;
+    const tr = getActiveTrack();
+    if (tr.paused) {
+      const p = tr.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } else {
+      tr.pause();
+    }
+    renderTransport();
+  };
+
+  const jumpToTrigger = () => {
+    if (!currentEventId) return;
+    const target = Math.max(0, triggerOffsetSec - 1.5);
+    seekSeconds(target);
+    const tr = getActiveTrack();
+    if (tr.paused) {
+      const p = tr.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
+  };
+
+  const cycleSpeed = () => {
+    speedIdx = (speedIdx + 1) % SPEEDS.length;
+    const rate = SPEEDS[speedIdx];
+    tracks.desensitized.playbackRate = rate;
+    tracks.raw.playbackRate = rate;
+    speedBtn.textContent = `${rate.toFixed(1)}x`;
+  };
+
+  ["desensitized", "raw"].forEach((modeKey) => {
+    const tr = tracks[modeKey];
+    tr.addEventListener("timeupdate", () => {
+      if (modeKey === activeMode) renderTransport();
+    });
+    tr.addEventListener("loadedmetadata", () => {
+      if (modeKey === activeMode) renderTransport();
+    });
+    tr.addEventListener("play", () => {
+      if (modeKey === activeMode) playBtn.textContent = "❚❚";
+    });
+    tr.addEventListener("pause", () => {
+      if (modeKey === activeMode) playBtn.textContent = "▶";
+    });
+    tr.addEventListener("ended", () => {
+      if (modeKey === activeMode) playBtn.textContent = "▶";
+    });
+  });
+
+  playBtn.addEventListener("click", togglePlay);
+  jumpBtn.addEventListener("click", jumpToTrigger);
+  speedBtn.addEventListener("click", cycleSpeed);
+  desensBtn.addEventListener("click", () => setMode("desensitized"));
+  rawBtn.addEventListener("click", () => setMode("raw"));
+
+  scrubber.addEventListener("input", () => {
+    isScrubbing = true;
+    const dur = getEffectiveDuration();
+    const ratio = Number(scrubber.value) / 1000;
+    const t = ratio * dur;
+    timeEl.textContent = `${formatClock(t)} / ${formatClock(dur)}`;
+    cfg.setRatio(ratio);
+    const wf = cfg.getWf();
+    if (wf) drawWaveform(cfg.canvasId, wf, ratio);
+  });
+  scrubber.addEventListener("change", () => {
+    isScrubbing = false;
+    const dur = getEffectiveDuration();
+    seekSeconds((Number(scrubber.value) / 1000) * dur);
+  });
+
+  canvas.addEventListener("click", (e) => {
+    const wf = cfg.getWf();
+    if (!wf) return;
+    const rect = canvas.getBoundingClientRect();
+    const ratio = Math.max(0.002, Math.min(0.998, (e.clientX - rect.left) / rect.width));
+    seekSeconds(ratio * getEffectiveDuration());
+  });
+
+  return {
+    loadEvent,
+    setMode,
+    toggleMode: () => setMode(activeMode === "raw" ? "desensitized" : "raw"),
+    togglePlay,
+    jumpToTrigger,
+    pause: pauseAll,
+    getMode: () => activeMode,
+  };
+}
 
 const VIEW_META = {
   overview: {
@@ -529,6 +818,13 @@ async function loadEvents() {
     events.map((e) => `<option value="${e.event_id}">${formatShortTime(e.raw_evidence.trigger_time)} · ${e.event_id}</option>`).join("");
   corSel.value = curCorVal;
 
+  // Prune selections no longer in filtered list
+  const visibleSet = new Set(events.map((e) => e.event_id));
+  for (const id of [...state.selectedIds]) {
+    if (!visibleSet.has(id)) state.selectedIds.delete(id);
+  }
+  syncBatchBar();
+
   // Vault List
   const listEl = $("event-list");
   if (!events.length) {
@@ -536,6 +832,7 @@ async function loadEvents() {
     $("inspector-empty").classList.remove("hidden");
     $("inspector-content").classList.add("hidden");
     state.selectedEventId = null;
+    if (vaultABPlayer) vaultABPlayer.pause();
     return;
   }
 
@@ -545,25 +842,38 @@ async function loadEvents() {
       const h = ev.human_review;
       const bMeta = BAND_LABELS[m.trigger_band] || { short: m.trigger_band, cls: "" };
       const selected = ev.event_id === state.selectedEventId ? "selected" : "";
+      const checked = state.selectedIds.has(ev.event_id) ? "checked" : "";
       const catText = h.label ? getCategoryDisplay(h.label) : bMeta.short;
       const dirText = h.direction ? ` · ${getDirectionDisplay(h.direction, true)}` : "";
       const revPill = h.verified
         ? `<span class="pill-tag pill-ok">已复核</span>`
         : `<span class="pill-tag pill-amber">待复核</span>`;
       return `
-        <button type="button" class="vault-item ${selected}" data-id="${ev.event_id}">
-          <div class="vault-item-top">
-            <span class="mono">${formatShortTime(ev.raw_evidence.trigger_time)}</span>
-            ${revPill}
-          </div>
-          <div class="vault-item-bottom">
-            <span>${escapeHtml(catText)}${escapeHtml(dirText)}</span>
-            <strong class="mono">+${m.delta_db.toFixed(1)} dB · ${m.duration_sec.toFixed(1)}s</strong>
-          </div>
-        </button>
+        <div class="vault-row">
+          <input type="checkbox" class="vault-check" data-check-id="${ev.event_id}" aria-label="勾选 ${ev.event_id}" ${checked} />
+          <button type="button" class="vault-item ${selected}" data-id="${ev.event_id}">
+            <div class="vault-item-top">
+              <span class="mono">${formatShortTime(ev.raw_evidence.trigger_time)}</span>
+              ${revPill}
+            </div>
+            <div class="vault-item-bottom">
+              <span>${escapeHtml(catText)}${escapeHtml(dirText)}</span>
+              <strong class="mono">+${m.delta_db.toFixed(1)} dB · ${m.duration_sec.toFixed(1)}s</strong>
+            </div>
+          </button>
+        </div>
       `;
     })
     .join("");
+
+  listEl.querySelectorAll(".vault-check").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const id = cb.dataset.checkId;
+      if (cb.checked) state.selectedIds.add(id);
+      else state.selectedIds.delete(id);
+      syncBatchBar();
+    });
+  });
 
   listEl.querySelectorAll(".vault-item").forEach((btn) => {
     btn.addEventListener("click", () => selectVaultEvent(btn.dataset.id));
@@ -572,7 +882,45 @@ async function loadEvents() {
   if (!state.selectedEventId || !events.some((e) => e.event_id === state.selectedEventId)) {
     selectVaultEvent(events[0].event_id);
   } else {
-    renderVaultInspector(events.find((e) => e.event_id === state.selectedEventId));
+    renderVaultInspector(events.find((e) => e.event_id === state.selectedEventId), false);
+  }
+}
+
+function syncBatchBar() {
+  const count = state.selectedIds.size;
+  const countEl = $("batch-selected-count");
+  const actionsEl = $("batch-actions-row");
+  if (countEl) countEl.textContent = `已选 ${count} 条`;
+  if (actionsEl) actionsEl.classList.toggle("hidden", count === 0);
+}
+
+async function runBatchReview(label, direction, notes) {
+  const ids = [...state.selectedIds];
+  if (!ids.length) {
+    showToast("请先勾选需要批量复核的记录", "error");
+    return;
+  }
+  const btns = ["btn-batch-self", "btn-batch-street", "btn-batch-upstairs"].map((id) => $(id));
+  btns.forEach((b) => { if (b) b.disabled = true; });
+  try {
+    const res = await apiFetch("/api/events/batch-review", {
+      method: "POST",
+      body: JSON.stringify({
+        event_ids: ids,
+        verified: true,
+        label,
+        direction,
+        notes,
+      }),
+    });
+    state.selectedIds.clear();
+    syncBatchBar();
+    showToast(`已批量复核 ${res.updated_count} 条记录（原始哈希不变）`, "success");
+    await Promise.all([loadOverview(), loadEvents()]);
+  } catch (err) {
+    showToast(`批量复核失败: ${err.message}`, "error");
+  } finally {
+    btns.forEach((b) => { if (b) b.disabled = false; });
   }
 }
 
@@ -585,24 +933,12 @@ function selectVaultEvent(eventId) {
   });
   const ev = state.events.find((e) => e.event_id === eventId);
   if (ev) {
-    renderVaultInspector(ev);
+    renderVaultInspector(ev, true);
     loadVaultWaveform(eventId);
   }
 }
 
-function setVaultAudioMode(mode) {
-  state.audioMode = mode === "raw" ? "raw" : "desensitized";
-  $("btn-audio-desens").className = "mini-seg-btn" + (state.audioMode === "desensitized" ? " active" : "");
-  $("btn-audio-raw").className = "mini-seg-btn" + (state.audioMode === "raw" ? " active warn-active" : "");
-  if (!state.selectedEventId) return;
-  const isRaw = state.audioMode === "raw";
-  $("audio-mode-hint").textContent = isRaw
-    ? "警告：本地原始无损音频（仅限个人核实，严禁外发）"
-    : "当前播放：≤250 Hz 低通脱敏副本（消除清晰人声对话）";
-  $("event-audio-player").src = `/api/events/${encodeURIComponent(state.selectedEventId)}/audio?mode=${isRaw ? "raw" : "desensitized"}`;
-}
-
-function renderVaultInspector(ev) {
+function renderVaultInspector(ev, reloadAudio = true) {
   $("inspector-empty").classList.add("hidden");
   $("inspector-content").classList.remove("hidden");
 
@@ -631,7 +967,9 @@ function renderVaultInspector(ev) {
   $("rev-verified").checked = Boolean(h.verified);
   $("rev-notes").value = h.notes || "";
 
-  setVaultAudioMode("desensitized");
+  if (reloadAudio && vaultABPlayer) {
+    vaultABPlayer.loadEvent(ev.event_id, m.duration_sec, calcTriggerOffsetSec(ev));
+  }
 }
 
 /* Slide-Over Evidence Drawer */
@@ -663,7 +1001,9 @@ async function openEvidenceDrawer(eventId) {
   $("drw-rev-verified").checked = Boolean(h.verified);
   $("drw-rev-notes").value = h.notes || "";
 
-  setDrawerAudioMode("desensitized");
+  if (drawerABPlayer) {
+    drawerABPlayer.loadEvent(ev.event_id, m.duration_sec, calcTriggerOffsetSec(ev));
+  }
   $("drawer-scrim").classList.remove("hidden");
   $("evidence-drawer").classList.add("open");
 
@@ -678,17 +1018,7 @@ async function openEvidenceDrawer(eventId) {
 function closeEvidenceDrawer() {
   $("evidence-drawer").classList.remove("open");
   $("drawer-scrim").classList.add("hidden");
-  $("drawer-audio-player").pause();
-}
-
-function setDrawerAudioMode(mode) {
-  state.drawerAudioMode = mode === "raw" ? "raw" : "desensitized";
-  $("drw-audio-desens").className = "mini-seg-btn" + (state.drawerAudioMode === "desensitized" ? " active" : "");
-  $("drw-audio-raw").className = "mini-seg-btn" + (state.drawerAudioMode === "raw" ? " active warn-active" : "");
-  if (!state.drawerEventId) return;
-  const isRaw = state.drawerAudioMode === "raw";
-  $("drw-audio-hint").textContent = isRaw ? "本地原件（严禁外发）" : "≤250 Hz 低通脱敏副本";
-  $("drawer-audio-player").src = `/api/events/${encodeURIComponent(state.drawerEventId)}/audio?mode=${isRaw ? "raw" : "desensitized"}`;
+  if (drawerABPlayer) drawerABPlayer.pause();
 }
 
 /* Shared Oscilloscope Waveform Renderer */
@@ -759,6 +1089,25 @@ function drawWaveform(canvasId, wf, playheadRatio) {
     ctx.fillRect(x, midY + 1, w, Math.max(1, highH));
   }
 
+  // Trigger onset vertical marker (shows where pre-roll ends and noise starts)
+  if (wf.trigger_offset_sec > 0.5 && wf.duration_sec > 0) {
+    const tx = Math.min(cssW - 2, Math.max(2, (wf.trigger_offset_sec / wf.duration_sec) * cssW));
+    ctx.save();
+    ctx.strokeStyle = highColor;
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(tx, 0);
+    ctx.lineTo(tx, cssH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = highColor;
+    ctx.font = "bold 10px monospace";
+    const tLabelX = tx > cssW - 44 ? tx - 38 : tx + 4;
+    ctx.fillText(`触发 ${wf.trigger_offset_sec.toFixed(0)}s`, tLabelX, 24);
+    ctx.restore();
+  }
+
   if (playheadRatio > 0) {
     const px = Math.min(cssW - 1, Math.max(1, playheadRatio * cssW));
     ctx.strokeStyle = accentColor;
@@ -781,37 +1130,6 @@ function drawWaveform(canvasId, wf, playheadRatio) {
     const labelX = px > cssW - 48 ? px - 40 : px + 5;
     ctx.fillText(secLabel, labelX, cssH - 6);
   }
-}
-
-function wireWaveformSeek(canvasId, playerId, getWf, setRatio) {
-  const player = $(playerId);
-  const canvas = $(canvasId);
-
-  player.addEventListener("timeupdate", () => {
-    if (player.duration && Number.isFinite(player.duration) && (!player.paused || player.currentTime > 0)) {
-      const ratio = player.currentTime / player.duration;
-      setRatio(ratio);
-      drawWaveform(canvasId, getWf(), ratio);
-    }
-  });
-
-  canvas.addEventListener("click", (e) => {
-    const wf = getWf();
-    if (!wf) return;
-    const rect = canvas.getBoundingClientRect();
-    const ratio = Math.max(0.005, Math.min(0.995, (e.clientX - rect.left) / rect.width));
-    setRatio(ratio);
-    drawWaveform(canvasId, wf, ratio);
-    const applySeek = () => {
-      const targetDur = player.duration && Number.isFinite(player.duration) ? player.duration : wf.duration_sec;
-      if (targetDur > 0) player.currentTime = ratio * targetDur;
-    };
-    if (player.readyState >= 1) applySeek();
-    else {
-      player.addEventListener("loadedmetadata", applySeek, { once: true });
-      player.load();
-    }
-  });
 }
 
 /* Corroboration & Dual-Node */
@@ -1090,9 +1408,141 @@ function initUploadDefaultTime() {
   inp.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T23:00`;
 }
 
+async function loadMonitorStatus() {
+  try {
+    const st = await apiFetch("/api/monitor/status");
+    const dot = $("monitor-gate-dot");
+    const title = $("monitor-gate-title");
+    const meta = $("monitor-gate-meta");
+    const btnPause = $("btn-pause-30m");
+    const btnResume = $("btn-resume-now");
+    if (!dot || !title || !meta) return;
+
+    if (st.is_paused) {
+      dot.className = "live-dot danger";
+      title.textContent = "已暂停录证（临睡免打扰）";
+      meta.textContent = `至 ${formatShortTime(st.paused_until)} 自动恢复${st.pause_reason ? ` · ${st.pause_reason}` : ""}`;
+      btnPause.classList.add("hidden");
+      btnResume.classList.remove("hidden");
+    } else {
+      btnPause.classList.remove("hidden");
+      btnResume.classList.add("hidden");
+      const statusLabel = {
+        running: "夜间实时收音中",
+        standby_outside_schedule: "白天待机中（已释放麦克风）",
+        device_error_retrying: "麦克风断开 · 自动重试中",
+        stalled_no_audio: "音频流超时 · 自愈中",
+        stopped: "上次值守已结束",
+      }[st.heartbeat_status] || "监测未上报心跳";
+      dot.className = "live-dot" + (st.heartbeat_status === "device_error_retrying" || st.heartbeat_status === "stalled_no_audio" ? " danger" : "");
+      title.textContent = statusLabel;
+      const parts = [];
+      if (st.low_baseline_dbfs !== null && st.high_baseline_dbfs !== null) {
+        parts.push(`底噪 ${st.low_baseline_dbfs}/${st.high_baseline_dbfs} dBFS`);
+      }
+      if (st.period_max_low_delta_db !== null && st.period_max_high_delta_db !== null) {
+        parts.push(`最大Δ +${st.period_max_low_delta_db}/+${st.period_max_high_delta_db} dB`);
+      }
+      if (st.near_miss_blocks > 0) {
+        parts.push(`准超标 ${st.near_miss_blocks} 帧`);
+      }
+      if (st.heartbeat_timestamp) {
+        parts.push(`心跳 ${formatShortTime(st.heartbeat_timestamp)}`);
+      }
+      meta.textContent = parts.length ? parts.join(" · ") : "等待 daemon 写入心跳";
+    }
+  } catch {
+    // Keep non-blocking
+  }
+}
+
+async function setMonitorPause(minutes) {
+  try {
+    await apiFetch("/api/monitor/pause", {
+      method: "POST",
+      body: JSON.stringify({
+        minutes,
+        reason: minutes > 0 ? "临睡前本户活动免打扰" : "",
+      }),
+    });
+    showToast(minutes > 0 ? `已暂停录证 ${minutes} 分钟，到点自动恢复` : "已立即恢复声学监测录证", "success");
+    await loadMonitorStatus();
+  } catch (err) {
+    showToast(`设置暂停状态失败: ${err.message}`, "error");
+  }
+}
+
+async function loadMultiDayHeatmap() {
+  const wrap = $("heatmap-wrap");
+  const sub = $("heatmap-summary-sub");
+  if (!wrap) return;
+  try {
+    const hm = await apiFetch("/api/analytics/heatmap?days=14");
+    if (sub) {
+      sub.textContent = hm.active_days
+        ? `近 ${hm.active_days} 天共 ${hm.total_events} 次（确认楼上 ${hm.upstairs_confirmed_count} 次）· 最高发 ${hm.peak_hour_label} · 外部互证 ${hm.corroboration_count} 次`
+        : "暂无跨天记录，连续运行多晚后自动呈现夜间复现热力图";
+    }
+    if (!hm.rows.length) {
+      wrap.innerHTML = `<div class="empty-state" style="padding:18px"><p>暂无跨天复现数据。</p></div>`;
+      return;
+    }
+
+    const headHours = hm.hours_order.map((h) => `<th class="mono">${String(h).padStart(2, "0")}</th>`).join("");
+    const bodyRows = hm.rows
+      .map((row) => {
+        const cellsHtml = row.cells
+          .map((c) => {
+            const lvl = c.count === 0 ? "" : c.count === 1 ? "lvl-1" : c.count <= 3 ? "lvl-2" : c.count <= 6 ? "lvl-3" : "lvl-4";
+            const tip = `${row.date} ${c.label}: ${c.count} 次${c.count > 0 ? ` (最高 +${c.max_delta_db} dB)` : ""}`;
+            return `<td class="hm-cell mono ${lvl}" title="${escapeHtml(tip)}">${c.count > 0 ? c.count : ""}</td>`;
+          })
+          .join("");
+        return `
+          <tr>
+            <td><button type="button" class="heatmap-date-btn mono" data-hm-date="${row.date}">${row.date}</button></td>
+            ${cellsHtml}
+          </tr>
+        `;
+      })
+      .join("");
+
+    wrap.innerHTML = `
+      <table class="heatmap-table">
+        <thead>
+          <tr><th class="hm-date-col">日期 / 时段</th>${headHours}</tr>
+        </thead>
+        <tbody>${bodyRows}</tbody>
+      </table>
+    `;
+
+    wrap.querySelectorAll("button[data-hm-date]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedDate = btn.dataset.hmDate;
+        $("global-date-select").value = state.selectedDate;
+        refreshAll();
+      });
+    });
+  } catch {
+    wrap.innerHTML = `<div class="empty-state" style="padding:18px"><p>热力图加载失败。</p></div>`;
+  }
+}
+
+async function copyMultiDaySummary() {
+  try {
+    const res = await apiFetch("/api/reports/summary?days=14");
+    await navigator.clipboard.writeText(res.markdown);
+    showToast(`已复制 ${res.date_range} 一页纸脱敏维权摘要`, "success");
+  } catch (err) {
+    showToast(`复制摘要失败: ${err.message}`, "error");
+  }
+}
+
 async function refreshAll() {
   await Promise.all([
     loadOverview(),
+    loadMonitorStatus(),
+    loadMultiDayHeatmap(),
     loadEvents(),
     loadCorroborations(),
     loadCorrelateAndConfig(),
@@ -1116,22 +1566,121 @@ function bindEvents() {
       e.preventDefault();
       if ($("cmd-backdrop").classList.contains("hidden")) openCommandPalette();
       else closeCommandPalette();
-    } else if (e.key === "Escape") {
+      return;
+    }
+    if (e.key === "Escape") {
       closeCommandPalette();
       closeEvidenceDrawer();
+      return;
+    }
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !$("cmd-backdrop").classList.contains("hidden")) {
+      return;
+    }
+    const drawerOpen = $("evidence-drawer").classList.contains("open");
+    const activePlayer = drawerOpen ? drawerABPlayer : state.activeTab === "evidence" ? vaultABPlayer : null;
+    if (!activePlayer) return;
+
+    const k = e.key.toLowerCase();
+    if (e.code === "Space") {
+      e.preventDefault();
+      activePlayer.togglePlay();
+    } else if (k === "m") {
+      e.preventDefault();
+      activePlayer.toggleMode();
+    } else if (k === "t") {
+      e.preventDefault();
+      activePlayer.jumpToTrigger();
+    } else if (!drawerOpen && (k === "j" || k === "k") && state.events.length > 1) {
+      e.preventDefault();
+      const idx = state.events.findIndex((ev) => ev.event_id === state.selectedEventId);
+      const nextIdx = k === "j"
+        ? Math.min(state.events.length - 1, Math.max(0, idx + 1))
+        : Math.max(0, idx - 1);
+      selectVaultEvent(state.events[nextIdx].event_id);
     }
   });
 
   $("btn-close-drawer").addEventListener("click", closeEvidenceDrawer);
   $("drawer-scrim").addEventListener("click", closeEvidenceDrawer);
 
-  wireWaveformSeek("waveform-canvas", "event-audio-player", () => state.waveformData, (r) => { state.playheadRatio = r; });
-  wireWaveformSeek("drawer-waveform-canvas", "drawer-audio-player", () => state.drawerWaveformData, (r) => { state.drawerPlayheadRatio = r; });
+  vaultABPlayer = createSeamlessABPlayer({
+    desensTrackId: "vault-audio-track-desens",
+    rawTrackId: "vault-audio-track-raw",
+    playBtnId: "vault-ab-play",
+    scrubberId: "vault-ab-scrubber",
+    timeId: "vault-ab-time",
+    jumpBtnId: "vault-ab-jump",
+    speedBtnId: "vault-ab-speed",
+    desensBtnId: "btn-audio-desens",
+    rawBtnId: "btn-audio-raw",
+    hintId: "audio-mode-hint",
+    canvasId: "waveform-canvas",
+    desensHint: "≤250 Hz 脱敏（已自动响度增强 · 切换共享进度不断流）",
+    rawHint: "警告：本地原始无损音频（仅限个人核实，严禁外发）",
+    getWf: () => state.waveformData,
+    setRatio: (r) => { state.playheadRatio = r; },
+  });
 
-  $("btn-audio-desens").addEventListener("click", () => setVaultAudioMode("desensitized"));
-  $("btn-audio-raw").addEventListener("click", () => setVaultAudioMode("raw"));
-  $("drw-audio-desens").addEventListener("click", () => setDrawerAudioMode("desensitized"));
-  $("drw-audio-raw").addEventListener("click", () => setDrawerAudioMode("raw"));
+  drawerABPlayer = createSeamlessABPlayer({
+    desensTrackId: "drw-audio-track-desens",
+    rawTrackId: "drw-audio-track-raw",
+    playBtnId: "drw-ab-play",
+    scrubberId: "drw-ab-scrubber",
+    timeId: "drw-ab-time",
+    jumpBtnId: "drw-ab-jump",
+    speedBtnId: "drw-ab-speed",
+    desensBtnId: "drw-audio-desens",
+    rawBtnId: "drw-audio-raw",
+    hintId: "drw-audio-hint",
+    canvasId: "drawer-waveform-canvas",
+    desensHint: "≤250 Hz 脱敏（自动响度增强）",
+    rawHint: "本地原件（严禁外发）",
+    getWf: () => state.drawerWaveformData,
+    setRatio: (r) => { state.drawerPlayheadRatio = r; },
+  });
+
+  $("btn-batch-all").addEventListener("click", () => {
+    state.events.forEach((ev) => state.selectedIds.add(ev.event_id));
+    document.querySelectorAll(".vault-check").forEach((cb) => { cb.checked = true; });
+    syncBatchBar();
+  });
+  $("btn-batch-unverified").addEventListener("click", () => {
+    state.selectedIds.clear();
+    state.events.forEach((ev) => {
+      if (!ev.human_review.verified) state.selectedIds.add(ev.event_id);
+    });
+    document.querySelectorAll(".vault-check").forEach((cb) => {
+      cb.checked = state.selectedIds.has(cb.dataset.checkId);
+    });
+    syncBatchBar();
+  });
+  $("btn-batch-clear").addEventListener("click", () => {
+    state.selectedIds.clear();
+    document.querySelectorAll(".vault-check").forEach((cb) => { cb.checked = false; });
+    syncBatchBar();
+  });
+  $("btn-batch-self").addEventListener("click", () => runBatchReview("self_noise", "self_household", "批量复核：本户日常活动误触"));
+  $("btn-batch-street").addEventListener("click", () => runBatchReview("street_traffic", "outdoor", "批量复核：窗外环境声"));
+  $("btn-batch-upstairs").addEventListener("click", () => runBatchReview(null, "upstairs", null));
+
+  $("btn-quick-self-next").addEventListener("click", async () => {
+    if (!state.selectedEventId) return;
+    const idx = state.events.findIndex((e) => e.event_id === state.selectedEventId);
+    const nextEvent = state.events[idx + 1] || state.events[idx - 1] || null;
+    const nextId = nextEvent ? nextEvent.event_id : null;
+    await saveReviewFor(
+      state.selectedEventId,
+      true,
+      "self_noise",
+      "self_household",
+      $("rev-notes").value || "本户日常活动误触",
+      "btn-quick-self-next"
+    );
+    if (nextId && state.events.some((e) => e.event_id === nextId)) {
+      selectVaultEvent(nextId);
+    }
+  });
 
   const copySha = async (elId) => {
     const sha = $(elId).textContent;
@@ -1185,6 +1734,9 @@ function bindEvents() {
   $("btn-topbar-export").addEventListener("click", () => { switchTab("export"); triggerShareExport(); });
   $("btn-goto-evidence").addEventListener("click", () => switchTab("evidence"));
   $("btn-refresh-correlate").addEventListener("click", loadCorrelateAndConfig);
+  $("btn-pause-30m").addEventListener("click", () => setMonitorPause(30));
+  $("btn-resume-now").addEventListener("click", () => setMonitorPause(0));
+  $("btn-copy-narrative").addEventListener("click", copyMultiDaySummary);
 
   const runStorageCleanup = async (purgeFp) => {
     try {

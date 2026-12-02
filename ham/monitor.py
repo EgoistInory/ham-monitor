@@ -49,6 +49,7 @@ class NoiseMonitor:
         sync_client: Optional[Any] = None,
         heartbeat_interval_sec: float = 300.0,
         heartbeat_path: Optional[Path] = None,
+        control_path: Optional[Path] = None,
     ) -> None:
         self._cfg = config
         self._source = source
@@ -58,6 +59,7 @@ class NoiseMonitor:
         self._sync_client = sync_client
         self._heartbeat_interval_sec = heartbeat_interval_sec
         self._heartbeat_path = heartbeat_path
+        self._control_path = control_path
         self._stop_requested = False
         self.last_run_stats: Optional[Dict[str, Any]] = None
 
@@ -92,6 +94,22 @@ class NoiseMonitor:
                 # Not in main thread or unsupported platform signal
                 pass
 
+    def _read_paused_until(self) -> Optional[datetime]:
+        """Check optional monitor_control.json for user-initiated bedtime snooze/pause."""
+        if self._control_path is None or not self._control_path.exists():
+            return None
+        try:
+            data = json.loads(self._control_path.read_text(encoding="utf-8"))
+            raw_until = data.get("paused_until")
+            if not raw_until:
+                return None
+            dt = datetime.fromisoformat(str(raw_until))
+            if dt.tzinfo is None:
+                dt = dt.astimezone()
+            return dt
+        except Exception:
+            return None
+
     def _emit_heartbeat(
         self,
         status: str,
@@ -100,21 +118,29 @@ class NoiseMonitor:
         last_metrics: Optional[Any],
         zero_block_streak: int,
         log_line: bool = True,
+        period_max_low_delta: float = 0.0,
+        period_max_high_delta: float = 0.0,
+        near_miss_blocks: int = 0,
+        paused_until: Optional[datetime] = None,
     ) -> None:
-        """Record periodic liveliness & noise-floor baseline telemetry for audit."""
+        """Record periodic liveliness, near-miss telemetry, and noise-floor baseline for audit."""
         low_floor = round(float(last_metrics.low_baseline_dbfs), 1) if last_metrics is not None else None
         high_floor = round(float(last_metrics.high_baseline_dbfs), 1) if last_metrics is not None else None
         peak_dbfs = round(float(last_metrics.raw_peak_dbfs), 1) if last_metrics is not None else None
         if log_line:
             if last_metrics is not None:
                 logger.info(
-                    "[HEARTBEAT] status=%s | blocks=%d | events=%d | low_floor=%.1f dBFS | high_floor=%.1f dBFS | peak=%.1f dBFS",
+                    "[HEARTBEAT] status=%s | blocks=%d | events=%d | low_floor=%.1f dBFS | high_floor=%.1f dBFS | "
+                    "peak=%.1f dBFS | max_Δ=+%.1f/+%.1f dB | near_miss=%d",
                     status,
                     blocks_processed,
                     saved_count,
                     low_floor,
                     high_floor,
                     peak_dbfs,
+                    period_max_low_delta,
+                    period_max_high_delta,
+                    near_miss_blocks,
                 )
             else:
                 logger.info(
@@ -134,6 +160,10 @@ class NoiseMonitor:
                 "high_baseline_dbfs": high_floor,
                 "raw_peak_dbfs": peak_dbfs,
                 "zero_block_streak": zero_block_streak,
+                "period_max_low_delta_db": round(period_max_low_delta, 1),
+                "period_max_high_delta_db": round(period_max_high_delta, 1),
+                "near_miss_blocks": near_miss_blocks,
+                "paused_until": paused_until.isoformat(timespec="seconds") if paused_until is not None else None,
             }
             try:
                 self._heartbeat_path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,9 +183,18 @@ class NoiseMonitor:
         read_timeouts = 0
         silent_blocks = 0
         zero_block_streak = 0
+        near_miss_blocks = 0
+        period_near_miss_blocks = 0
+        period_max_low_delta = 0.0
+        period_max_high_delta = 0.0
+        session_max_low_delta = 0.0
+        session_max_high_delta = 0.0
         last_metrics: Optional[Any] = None
         last_heartbeat_ts = time.monotonic()
         last_silence_warn_ts = 0.0
+        last_control_poll_ts = -10.0
+        paused_until: Optional[datetime] = None
+        was_paused = False
 
         self._store.cleanup_old_raw()
         if self._sync_client is not None and self._sync_client.enabled:
@@ -196,18 +235,52 @@ class NoiseMonitor:
                     continue
 
                 raw_chunk, block_ts = item
+                now_mono = time.monotonic()
+                if self._control_path is not None and (now_mono - last_control_poll_ts) >= 2.0:
+                    paused_until = self._read_paused_until()
+                    last_control_poll_ts = now_mono
+                is_paused = paused_until is not None and local_now() < paused_until
+                if not is_paused:
+                    paused_until = None
+
                 metrics = self._analyzer.analyze(
                     raw_chunk,
-                    freeze_baseline=self._trigger.is_recording,
+                    freeze_baseline=(not is_paused and self._trigger.is_recording),
                 )
                 blocks_processed += 1
                 last_metrics = metrics
+
+                if metrics.baseline_ready:
+                    period_max_low_delta = max(period_max_low_delta, float(metrics.low_delta_db))
+                    period_max_high_delta = max(period_max_high_delta, float(metrics.high_delta_db))
+                    session_max_low_delta = max(session_max_low_delta, float(metrics.low_delta_db))
+                    session_max_high_delta = max(session_max_high_delta, float(metrics.high_delta_db))
+                    t_cfg = self._cfg.trigger
+                    low_hit = (
+                        metrics.low_rms_dbfs >= t_cfg.low_min_dbfs
+                        and metrics.low_delta_db >= t_cfg.low_delta_db
+                    )
+                    high_hit = (
+                        metrics.high_rms_dbfs >= t_cfg.high_min_dbfs
+                        and metrics.high_delta_db >= t_cfg.high_delta_db
+                    )
+                    if not is_paused and not low_hit and not high_hit:
+                        near_low = (
+                            metrics.low_delta_db >= (t_cfg.low_delta_db - 3.0)
+                            and metrics.low_rms_dbfs >= (t_cfg.low_min_dbfs - 3.0)
+                        )
+                        near_high = (
+                            metrics.high_delta_db >= (t_cfg.high_delta_db - 3.0)
+                            and metrics.high_rms_dbfs >= (t_cfg.high_min_dbfs - 3.0)
+                        )
+                        if near_low or near_high:
+                            near_miss_blocks += 1
+                            period_near_miss_blocks += 1
 
                 if metrics.raw_peak_dbfs <= -199.0:
                     silent_blocks += 1
                     zero_block_streak += 1
                     silence_sec = zero_block_streak * self._cfg.audio.block_duration_sec
-                    now_mono = time.monotonic()
                     if silence_sec >= 20.0 and (now_mono - last_silence_warn_ts) >= 300.0:
                         logger.error(
                             "Microphone outputting pure digital silence (<= -199 dBFS) for %.0fs; "
@@ -218,16 +291,38 @@ class NoiseMonitor:
                 else:
                     zero_block_streak = 0
 
-                now_mono = time.monotonic()
                 if self._heartbeat_interval_sec > 0 and (now_mono - last_heartbeat_ts) >= self._heartbeat_interval_sec:
                     self._emit_heartbeat(
-                        "running",
+                        "paused_by_user" if is_paused else "running",
                         blocks_processed,
                         len(saved_records),
                         last_metrics,
                         zero_block_streak,
+                        period_max_low_delta=period_max_low_delta,
+                        period_max_high_delta=period_max_high_delta,
+                        near_miss_blocks=period_near_miss_blocks,
+                        paused_until=paused_until,
                     )
+                    period_max_low_delta = 0.0
+                    period_max_high_delta = 0.0
+                    period_near_miss_blocks = 0
                     last_heartbeat_ts = now_mono
+
+                if is_paused:
+                    if not was_paused:
+                        logger.info("已进入用户临睡免打扰暂停状态，至 %s 自动恢复录证", paused_until.isoformat(timespec="seconds"))
+                        flushed = self._trigger.flush()
+                        if flushed is not None:
+                            try:
+                                record = self._store.save_event(flushed, ntp_synced=self._ntp_synced)
+                                saved_records.append(record)
+                            except RuntimeError as quota_err:
+                                logger.error("Storage quota reached on pause flush: %s", quota_err)
+                        was_paused = True
+                    continue
+                elif was_paused:
+                    logger.info("免打扰暂停已结束，恢复正常声学触发录证。")
+                    was_paused = False
 
                 completed = self._trigger.process_block(raw_chunk, metrics, block_ts)
                 if completed is not None:
@@ -283,6 +378,10 @@ class NoiseMonitor:
                 "read_timeouts": read_timeouts,
                 "silent_blocks": silent_blocks,
                 "silent_ratio_pct": silent_ratio,
+                "near_miss_blocks": near_miss_blocks,
+                "near_miss_sec": round(near_miss_blocks * self._cfg.audio.block_duration_sec, 1),
+                "max_low_delta_db": round(session_max_low_delta, 1),
+                "max_high_delta_db": round(session_max_high_delta, 1),
                 "last_low_baseline_dbfs": round(float(last_metrics.low_baseline_dbfs), 1)
                 if last_metrics is not None
                 else None,

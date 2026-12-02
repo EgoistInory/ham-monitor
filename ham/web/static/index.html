@@ -55,14 +55,22 @@
       </div>
 
       <div class="drawer-section">
-        <div class="section-row-between" style="margin-bottom:8px">
+        <div class="section-row-between" style="margin-bottom:8px; gap:8px; flex-wrap:wrap">
           <div class="mini-seg" role="group" aria-label="抽屉播放模式">
             <button type="button" id="drw-audio-desens" class="mini-seg-btn active">脱敏 ≤250Hz</button>
             <button type="button" id="drw-audio-raw" class="mini-seg-btn">本地原件</button>
           </div>
-          <span id="drw-audio-hint" class="micro-caption">低通脱敏副本</span>
+          <span id="drw-audio-hint" class="micro-caption">≤250 Hz 脱敏（自动响度增强）</span>
         </div>
-        <audio id="drawer-audio-player" class="native-audio" controls preload="metadata"></audio>
+        <div class="ab-transport" id="drw-ab-transport">
+          <button type="button" id="drw-ab-play" class="ab-play-btn" aria-label="播放/暂停">▶</button>
+          <input type="range" id="drw-ab-scrubber" class="ab-scrubber" min="0" max="1000" value="0" aria-label="共享播放进度条" />
+          <span id="drw-ab-time" class="ab-time mono">00:00 / 00:00</span>
+          <button type="button" id="drw-ab-jump" class="ab-chip-btn" title="跳过前段安静预录，直达噪声触发点">触发点</button>
+          <button type="button" id="drw-ab-speed" class="ab-chip-btn mono" title="切换播放倍速">1.0x</button>
+        </div>
+        <audio id="drw-audio-track-desens" preload="metadata" hidden></audio>
+        <audio id="drw-audio-track-raw" preload="none" hidden></audio>
       </div>
 
       <div class="drawer-section">
@@ -197,6 +205,19 @@
 
         <!-- TAB 1: OVERVIEW -->
         <section id="tab-overview" class="tab-panel active">
+          <!-- Live Monitor Heartbeat & Bedtime Pause Gate -->
+          <div class="monitor-gate-bar" id="monitor-gate-bar">
+            <div class="monitor-gate-left">
+              <span class="live-dot" id="monitor-gate-dot"></span>
+              <strong id="monitor-gate-title">监测守护状态</strong>
+              <span id="monitor-gate-meta" class="micro-caption mono">读取心跳中...</span>
+            </div>
+            <div class="monitor-gate-actions">
+              <button type="button" id="btn-pause-30m" class="ab-chip-btn">临睡免打扰 · 暂停 30 分钟</button>
+              <button type="button" id="btn-resume-now" class="ab-chip-btn hidden">我已入睡 · 立即恢复录证</button>
+            </div>
+          </div>
+
           <!-- Unified 4-Cell Ruled Archival Metric Band (Willowsum Spotlight Signature) -->
           <div class="archival-kpi-band">
             <div class="kpi-cell">
@@ -248,6 +269,20 @@
               <div id="hourly-chart-wrap" class="chart-wrap"></div>
             </article>
           </div>
+
+          <!-- Multi-Day Recurrence Heatmap (Date x Hour Matrix) + One-Page Narrative Export -->
+          <article class="vellum-card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title serif">多日夜间复现热力图（Date × 时段矩阵）</h2>
+                <p class="card-sub" id="heatmap-summary-sub">跨天规律聚合：点击任意日期行即可快速筛查该日记录</p>
+              </div>
+              <div class="section-row-between" style="gap:8px">
+                <button type="button" id="btn-copy-narrative" class="btn btn-ghost-bordered">复制一页纸维权摘要</button>
+              </div>
+            </div>
+            <div id="heatmap-wrap" class="heatmap-wrap"></div>
+          </article>
 
           <!-- Taxonomy & Source Attribution Analytical Row -->
           <div class="taxonomy-charts-grid">
@@ -329,6 +364,21 @@
                     <option value="">全部方位归属</option>
                   </select>
                 </div>
+                <div class="batch-bar" id="vault-batch-bar">
+                  <div class="batch-bar-row">
+                    <div class="batch-select-links">
+                      <button type="button" id="btn-batch-all" class="link-btn">全选</button>
+                      <button type="button" id="btn-batch-unverified" class="link-btn">仅待复核</button>
+                      <button type="button" id="btn-batch-clear" class="link-btn">清空</button>
+                    </div>
+                    <span id="batch-selected-count" class="micro-caption mono">已选 0 条</span>
+                  </div>
+                  <div id="batch-actions-row" class="batch-actions-row hidden">
+                    <button type="button" id="btn-batch-self" class="ab-chip-btn">标为本户自噪</button>
+                    <button type="button" id="btn-batch-street" class="ab-chip-btn">标为窗外环境</button>
+                    <button type="button" id="btn-batch-upstairs" class="ab-chip-btn">标为楼上待细化</button>
+                  </div>
+                </div>
               </div>
               <div id="event-list" class="vault-event-list"></div>
             </aside>
@@ -371,9 +421,18 @@
                       <button type="button" id="btn-audio-desens" class="mini-seg-btn active">脱敏 ≤250Hz</button>
                       <button type="button" id="btn-audio-raw" class="mini-seg-btn">本地原件</button>
                     </div>
-                    <span id="audio-mode-hint" class="micro-caption">当前播放：≤250 Hz 低通脱敏副本（消除清晰人声对话）</span>
+                    <span id="audio-mode-hint" class="micro-caption">≤250 Hz 脱敏（已自动响度增强 · 切换共享进度不断流）</span>
                   </div>
-                  <audio id="event-audio-player" class="native-audio" controls preload="metadata"></audio>
+                  <div class="ab-transport" id="vault-ab-transport">
+                    <button type="button" id="vault-ab-play" class="ab-play-btn" aria-label="播放/暂停">▶</button>
+                    <input type="range" id="vault-ab-scrubber" class="ab-scrubber" min="0" max="1000" value="0" aria-label="共享播放进度条" />
+                    <span id="vault-ab-time" class="ab-time mono">00:00 / 00:00</span>
+                    <button type="button" id="vault-ab-jump" class="ab-chip-btn" title="跳过前段安静预录，直达噪声触发点 (快捷键 T)">跳至触发点</button>
+                    <button type="button" id="vault-ab-speed" class="ab-chip-btn mono" title="切换播放倍速">1.0x</button>
+                  </div>
+                  <div class="micro-caption" style="margin-top:6px">快捷键：<kbd class="kbd-hint mono">Space</kbd> 播放/暂停 · <kbd class="kbd-hint mono">M</kbd> 无缝切脱敏/原件 · <kbd class="kbd-hint mono">T</kbd> 跳至触发点 · <kbd class="kbd-hint mono">J/K</kbd> 切换事件</div>
+                  <audio id="vault-audio-track-desens" preload="metadata" hidden></audio>
+                  <audio id="vault-audio-track-raw" preload="none" hidden></audio>
                 </div>
 
                 <div class="inset-panel">
@@ -416,8 +475,9 @@
                     <span>客观事实备注（外发脱敏包默认隐藏，若包含则自动遮蔽手机号与房号）</span>
                     <textarea id="rev-notes" rows="2" placeholder="例如：23:42 连续蹦跳惊醒家人，已向物业管家书面反映..."></textarea>
                   </label>
-                  <div class="form-actions">
+                  <div class="form-actions" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center">
                     <button type="submit" id="btn-save-review" class="btn btn-forest">保存复核记录</button>
+                    <button type="button" id="btn-quick-self-next" class="btn btn-ghost-bordered">标记本户自噪并下一条 →</button>
                   </div>
                 </form>
               </div>

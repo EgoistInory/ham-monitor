@@ -410,3 +410,128 @@ def test_run_daemon_loop_waits_outside_schedule_and_runs_inside_window(tmp_path:
     assert sessions == 1
     assert created_sources == 1
     assert (tmp_path / "reports" / "2026-11-27_report.md").exists()
+
+
+def test_run_daemon_loop_recovers_after_unplugged_mic_error(tmp_path: Path, monkeypatch) -> None:
+    from scripts.run_monitor import run_daemon_loop
+
+    monkeypatch.setattr("ham.monitor.local_now", lambda: datetime(2026, 11, 27, 22, 35, 0))
+    sr = 16000
+    cfg = AppConfig(
+        audio=AudioConfig(sample_rate=sr, block_duration_sec=0.25),
+        schedule=ScheduleConfig(enabled=True, start_time="22:30", end_time="07:00"),
+        dsp=DSPConfig(baseline_warmup_sec=1.0),
+        storage=StorageConfig(
+            base_dir=str(tmp_path),
+            evidence_dir=str(tmp_path / "evidence"),
+            raw_dir=str(tmp_path / "raw"),
+            db_path=str(tmp_path / "ham_events.sqlite3"),
+            reports_dir=str(tmp_path / "reports"),
+        ),
+    )
+    store = EvidenceStore(cfg.storage, cfg.node)
+    heartbeat_file = tmp_path / "monitor_heartbeat.json"
+
+    class _FailingSource(SyntheticAudioSource):
+        def start(self) -> None:
+            raise ValueError("No input device matching '外置麦克风'")
+
+    attempts = 0
+
+    def _flaky_factory() -> SyntheticAudioSource:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return _FailingSource(np.zeros(sr, dtype=np.float32), sample_rate=sr, block_samples=cfg.audio.block_samples)
+        return SyntheticAudioSource(_make_noise(sr * 2, amp=2e-4, seed=21), sample_rate=sr, block_samples=cfg.audio.block_samples)
+
+    sessions = run_daemon_loop(
+        cfg=cfg,
+        store=store,
+        source_factory=_flaky_factory,
+        heartbeat_path=heartbeat_file,
+        ignore_schedule=False,
+        now_fn=lambda: datetime(2026, 11, 27, 22, 35, 0),
+        poll_interval_sec=0.01,
+        retry_interval_sec=0.01,
+        max_sessions=1,
+        use_caffeinate=False,
+    )
+    assert attempts == 2
+    assert sessions == 1
+
+
+def test_monitor_near_miss_telemetry_and_bedtime_pause_gate(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    sr = 16000
+    cfg = AppConfig(
+        audio=AudioConfig(sample_rate=sr, block_duration_sec=0.25),
+        schedule=ScheduleConfig(enabled=False),
+        dsp=DSPConfig(baseline_warmup_sec=1.0),
+        trigger=TriggerConfig(
+            low_delta_db=12.0,
+            low_min_dbfs=-55.0,
+            high_delta_db=14.0,
+            high_min_dbfs=-50.0,
+            min_active_sec=0.75,
+            pre_roll_sec=2.0,
+            post_roll_sec=2.0,
+        ),
+        storage=StorageConfig(
+            base_dir=str(tmp_path),
+            evidence_dir=str(tmp_path / "evidence"),
+            raw_dir=str(tmp_path / "raw"),
+            db_path=str(tmp_path / "ham_events.sqlite3"),
+            reports_dir=str(tmp_path / "reports"),
+        ),
+    )
+    store = EvidenceStore(cfg.storage, cfg.node)
+
+    # 1. Near-miss low-band burst (~17 dB above floor when trigger is 20 dB) -> 0 events, near_miss > 0
+    cfg_nm = AppConfig(
+        audio=cfg.audio,
+        schedule=cfg.schedule,
+        dsp=cfg.dsp,
+        trigger=TriggerConfig(
+            low_delta_db=20.0,
+            low_min_dbfs=-55.0,
+            high_delta_db=20.0,
+            high_min_dbfs=-50.0,
+            min_active_sec=0.75,
+            pre_roll_sec=2.0,
+            post_roll_sec=2.0,
+        ),
+        storage=cfg.storage,
+    )
+    sig_nm = _make_noise(sr * 6, amp=2e-3, seed=31)
+    sig_nm[2 * sr : int(3.5 * sr)] += _make_sine(int(1.5 * sr), 100.0, sr, amp=0.0028)
+    mon_nm = NoiseMonitor(
+        cfg_nm,
+        SyntheticAudioSource(sig_nm, sample_rate=sr, block_samples=cfg.audio.block_samples),
+        store,
+        ignore_schedule=True,
+    )
+    recs_nm = mon_nm.run(install_signals=False)
+    assert recs_nm == []
+    assert mon_nm.last_run_stats is not None
+    assert mon_nm.last_run_stats["near_miss_blocks"] > 0
+    assert mon_nm.last_run_stats["max_low_delta_db"] > 15.0
+    rep = store.generate_daily_report("2026-12-03", monitor_stats=mon_nm.last_run_stats)
+    assert "准超标脉冲 (Near-Miss)" in rep.read_text(encoding="utf-8")
+
+    # 2. Active bedtime pause gate suppresses even a huge burst
+    ctrl_path = tmp_path / "monitor_control.json"
+    future_until = (datetime.now().astimezone() + timedelta(minutes=30)).isoformat(timespec="seconds")
+    ctrl_path.write_text(json.dumps({"paused_until": future_until, "reason": "洗漱免打扰"}), encoding="utf-8")
+
+    sig_loud = _make_noise(sr * 6, amp=2e-4, seed=32)
+    sig_loud[2 * sr : 4 * sr] += _make_sine(2 * sr, 100.0, sr, amp=0.25)
+    mon_paused = NoiseMonitor(
+        cfg,
+        SyntheticAudioSource(sig_loud, sample_rate=sr, block_samples=cfg.audio.block_samples),
+        store,
+        ignore_schedule=True,
+        control_path=ctrl_path,
+    )
+    assert mon_paused.run(install_signals=False) == []

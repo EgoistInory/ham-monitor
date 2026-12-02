@@ -168,3 +168,89 @@ def test_web_chain_corroboration_correlate_and_export(tmp_path: Path) -> None:
     )
     assert cl.status_code == 200
     assert cl.json()["removed_files"] >= 1
+
+
+def test_web_batch_review_desensitized_normalization_and_trigger_offset(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    events = client.get("/api/events").json()
+    assert len(events) == 6
+    target_ids = [events[0]["event_id"], events[1]["event_id"]]
+
+    # Waveform returns trigger_offset_sec for UI jump-to-trigger
+    wf = client.get(f"/api/events/{target_ids[0]}/waveform?buckets=64").json()
+    assert wf["trigger_offset_sec"] == 3.0
+
+    # Desensitized audio returns loudness gain header while raw keeps 0.0 dB gain
+    audio_desens = client.get(f"/api/events/{target_ids[0]}/audio?mode=desensitized&normalize=true")
+    assert audio_desens.status_code == 200
+    assert "x-ham-audio-gain-db" in audio_desens.headers
+    assert float(audio_desens.headers["x-ham-audio-gain-db"]) >= 0.0
+
+    audio_raw = client.get(f"/api/events/{target_ids[0]}/audio?mode=raw")
+    assert audio_raw.status_code == 200
+    assert audio_raw.headers["x-ham-audio-gain-db"] == "0.0"
+
+    # Batch review updates multiple events atomically without breaking hash chain
+    batch = client.post(
+        "/api/events/batch-review",
+        json={
+            "event_ids": [*target_ids, "nonexistent_event_999"],
+            "verified": True,
+            "label": "self_noise",
+            "direction": "self_household",
+            "notes": "批量标为本户自噪",
+        },
+    )
+    assert batch.status_code == 200
+    bdata = batch.json()
+    assert bdata["updated_count"] == 2
+    assert bdata["missing_ids"] == ["nonexistent_event_999"]
+
+    for eid in target_ids:
+        ev = client.get(f"/api/events/{eid}").json()
+        assert ev["human_review"]["verified"] is True
+        assert ev["human_review"]["label"] == "self_noise"
+        assert ev["human_review"]["direction"] == "self_household"
+
+    # Hash chain must remain 100% valid after batch review
+    verify = client.post("/api/chain/verify").json()
+    assert verify["valid"] is True
+
+
+def test_web_monitor_pause_heatmap_and_multiday_summary(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+
+    # Desensitized bass enhancement header present
+    events = client.get("/api/events").json()
+    audio_enh = client.get(f"/api/events/{events[0]['event_id']}/audio?mode=desensitized&normalize=true&enhance_bass=true")
+    assert audio_enh.status_code == 200
+    assert audio_enh.headers["x-ham-audio-bass-enhanced"] == "1"
+
+    # Bedtime pause gate on/off
+    p_on = client.post("/api/monitor/pause", json={"minutes": 30, "reason": "睡前洗漱"})
+    assert p_on.status_code == 200
+    assert p_on.json()["is_paused"] is True
+    assert p_on.json()["paused_until"] is not None
+
+    st = client.get("/api/monitor/status").json()
+    assert st["is_paused"] is True
+
+    p_off = client.post("/api/monitor/pause", json={"minutes": 0})
+    assert p_off.status_code == 200
+    assert p_off.json()["is_paused"] is False
+
+    # Multi-day heatmap
+    hm = client.get("/api/analytics/heatmap?days=14")
+    assert hm.status_code == 200
+    hm_data = hm.json()
+    assert hm_data["active_days"] == 2
+    assert hm_data["total_events"] == 6
+    assert len(hm_data["rows"]) == 2
+    assert len(hm_data["rows"][0]["cells"]) == 24
+
+    # One-page narrative summary
+    sm = client.get("/api/reports/summary?days=14")
+    assert sm.status_code == 200
+    md = sm.json()["markdown"]
+    assert "室内夜间噪声长期复现汇总摘要" in md
+    assert "外部沟通与互证留痕" in md

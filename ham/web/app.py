@@ -7,7 +7,7 @@ import os
 import secrets
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional
 
@@ -22,7 +22,7 @@ from ham.audio_io import load_mono_audio
 from ham.capture import SyntheticAudioSource
 from ham.config import AppConfig, load_config
 from ham.correlate import correlate_dual_nodes
-from ham.desensitize import export_share_bundle
+from ham.desensitize import desensitize_audio_pcm, export_share_bundle, redact_text
 from ham.dsp import rms_dbfs
 from ham.evidence import EvidenceStore
 from ham.monitor import NoiseMonitor
@@ -34,6 +34,8 @@ from ham.taxonomy import (
 )
 from ham.web.demo import prepare_demo_sandbox
 from ham.web.schemas import (
+    BatchReviewRequest,
+    BatchReviewResponse,
     CategoryStatSchema,
     ChainVerifyResponse,
     CorrelatedPairSchema,
@@ -42,8 +44,14 @@ from ham.web.schemas import (
     DirectionStatSchema,
     EventRecordSchema,
     HourlyBucketSchema,
+    HeatmapCellSchema,
+    HeatmapRowSchema,
     IngestEventResponse,
     IngestUploadResponse,
+    MonitorPauseRequest,
+    MonitorStatusResponse,
+    MultiDayHeatmapResponse,
+    MultiDaySummaryResponse,
     NodeSummarySchema,
     OverviewResponse,
     ReviewUpdateRequest,
@@ -286,6 +294,22 @@ def review_event(
     return _to_event_schema(updated)
 
 
+@api_router.post("/events/batch-review")
+def batch_review_events(
+    payload: BatchReviewRequest,
+    state: StateDep,
+) -> BatchReviewResponse:
+    """Batch update human_review labels/directions for rapid false-positive triage."""
+    updated_count, missing_ids = state.store.batch_update_human_review(
+        event_ids=payload.event_ids,
+        verified=payload.verified,
+        label=payload.label,
+        direction=payload.direction,
+        notes=payload.notes,
+    )
+    return BatchReviewResponse(updated_count=updated_count, missing_ids=missing_ids)
+
+
 @api_router.get("/events/{event_id}/audio")
 def stream_event_audio(
     event_id: str,
@@ -293,6 +317,8 @@ def stream_event_audio(
     state: StateDep,
     mode: Annotated[Literal["desensitized", "raw"], Query()] = "desensitized",
     cutoff_hz: Annotated[float, Query(ge=80.0, le=400.0)] = 250.0,
+    normalize: Annotated[bool, Query()] = True,
+    enhance_bass: Annotated[bool, Query()] = True,
 ) -> Response:
     """Stream WAV playback preview with HTTP Range support (defaults to <=250 Hz desensitized)."""
     rec = state.store.get_event(event_id)
@@ -306,9 +332,15 @@ def stream_event_audio(
     if samples.ndim > 1:
         samples = samples[:, 0]
 
+    gain_db = 0.0
     if mode == "desensitized":
-        sos = butter(8, cutoff_hz, btype="lowpass", fs=sr, output="sos")
-        out_pcm = np.clip(sosfiltfilt(sos, samples), -1.0, 1.0).astype(np.float32)
+        out_pcm, gain_db = desensitize_audio_pcm(
+            samples,
+            sr,
+            cutoff_hz=cutoff_hz,
+            normalize=normalize,
+            enhance_bass=enhance_bass,
+        )
     else:
         out_pcm = samples.astype(np.float32)
 
@@ -320,6 +352,8 @@ def stream_event_audio(
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-store",
         "X-HAM-Audio-Mode": mode,
+        "X-HAM-Audio-Gain-Db": f"{gain_db:.1f}",
+        "X-HAM-Audio-Bass-Enhanced": "1" if (mode == "desensitized" and enhance_bass) else "0",
     }
 
     range_header = request.headers.get("range")
@@ -396,10 +430,20 @@ def get_event_waveform(
         low_energy.append(round(max(0.0, min(1.0, (low_db + 70.0) / 70.0)), 4))
         high_energy.append(round(max(0.0, min(1.0, (high_db + 70.0) / 70.0)), 4))
 
+    dur_sec = round(n / float(sr), 2)
+    trigger_offset_sec = 0.0
+    try:
+        t_start = datetime.fromisoformat(rec["raw_evidence"]["start_time"])
+        t_trig = datetime.fromisoformat(rec["raw_evidence"]["trigger_time"])
+        trigger_offset_sec = round(max(0.0, min(dur_sec, (t_trig - t_start).total_seconds())), 2)
+    except Exception:
+        trigger_offset_sec = 0.0
+
     return WaveformResponse(
         event_id=event_id,
         sample_rate=sr,
-        duration_sec=round(n / float(sr), 2),
+        duration_sec=dur_sec,
+        trigger_offset_sec=trigger_offset_sec,
         buckets=actual_buckets,
         raw_peaks=raw_peaks,
         low_energy=low_energy,
@@ -673,6 +717,202 @@ def get_system_config(state: StateDep) -> SystemConfigResponse:
         demo_mode=state.demo_mode,
         ingest_token_required=bool(state.ingest_token),
     )
+
+
+def _read_monitor_status(base_dir: Path) -> MonitorStatusResponse:
+    hb_path = base_dir / "monitor_heartbeat.json"
+    ctrl_path = base_dir / "monitor_control.json"
+    hb: dict[str, Any] = {}
+    if hb_path.exists():
+        try:
+            hb = json.loads(hb_path.read_text(encoding="utf-8"))
+        except Exception:
+            hb = {}
+
+    is_paused = False
+    paused_until_str: Optional[str] = None
+    pause_reason = ""
+    if ctrl_path.exists():
+        try:
+            ctrl = json.loads(ctrl_path.read_text(encoding="utf-8"))
+            raw_until = ctrl.get("paused_until")
+            if raw_until:
+                dt = datetime.fromisoformat(str(raw_until))
+                if dt.tzinfo is None:
+                    dt = dt.astimezone()
+                if datetime.now().astimezone() < dt:
+                    is_paused = True
+                    paused_until_str = dt.isoformat(timespec="seconds")
+                    pause_reason = str(ctrl.get("reason") or "")
+        except Exception:
+            pass
+
+    return MonitorStatusResponse(
+        heartbeat_status=str(hb.get("status") or "unknown"),
+        heartbeat_timestamp=hb.get("timestamp"),
+        blocks_processed=int(hb.get("blocks_processed") or 0),
+        low_baseline_dbfs=hb.get("low_baseline_dbfs"),
+        high_baseline_dbfs=hb.get("high_baseline_dbfs"),
+        period_max_low_delta_db=hb.get("period_max_low_delta_db"),
+        period_max_high_delta_db=hb.get("period_max_high_delta_db"),
+        near_miss_blocks=int(hb.get("near_miss_blocks") or 0),
+        is_paused=is_paused,
+        paused_until=paused_until_str,
+        pause_reason=pause_reason,
+    )
+
+
+@api_router.get("/monitor/status")
+def get_monitor_status(state: StateDep) -> MonitorStatusResponse:
+    """Return live monitor heartbeat telemetry and bedtime pause gate state."""
+    return _read_monitor_status(Path(state.config.storage.base_dir))
+
+
+@api_router.post("/monitor/pause")
+def set_monitor_pause(
+    payload: MonitorPauseRequest,
+    state: StateDep,
+) -> MonitorStatusResponse:
+    """Temporarily pause evidence capture (e.g. bedtime routine) or resume immediately (minutes=0)."""
+    base_dir = Path(state.config.storage.base_dir)
+    ctrl_path = base_dir / "monitor_control.json"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    if payload.minutes <= 0:
+        data = {"paused_until": None, "reason": "", "updated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    else:
+        until = datetime.now().astimezone() + timedelta(minutes=payload.minutes)
+        data = {
+            "paused_until": until.isoformat(timespec="seconds"),
+            "reason": payload.reason,
+            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+    tmp = ctrl_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(ctrl_path)
+    return _read_monitor_status(base_dir)
+
+
+def _build_multiday_heatmap(state: WebState, days: int) -> MultiDayHeatmapResponse:
+    all_events = state.store.list_all_events()
+    all_corroborations = state.store.list_corroboration_logs()
+    hour_order = list(range(20, 24)) + list(range(0, 20))
+
+    by_date: dict[str, list[dict[str, Any]]] = {}
+    for ev in all_events:
+        d = datetime.fromisoformat(ev["raw_evidence"]["trigger_time"]).strftime("%Y-%m-%d")
+        by_date.setdefault(d, []).append(ev)
+
+    sorted_dates = sorted(by_date.keys(), reverse=True)[:days]
+    selected_date_set = set(sorted_dates)
+
+    rows: list[HeatmapRowSchema] = []
+    hour_totals: dict[int, int] = {h: 0 for h in range(24)}
+    total_events = 0
+    upstairs_confirmed = 0
+
+    for d in sorted_dates:
+        evs = by_date[d]
+        cells_map: dict[int, dict[str, float | int]] = {
+            h: {"count": 0, "max_delta": 0.0} for h in range(24)
+        }
+        up_cnt = 0
+        for ev in evs:
+            total_events += 1
+            hr = datetime.fromisoformat(ev["raw_evidence"]["trigger_time"]).hour
+            cells_map[hr]["count"] = int(cells_map[hr]["count"]) + 1
+            cells_map[hr]["max_delta"] = max(
+                float(cells_map[hr]["max_delta"]),
+                float(ev["algo_metrics"]["delta_db"]),
+            )
+            hour_totals[hr] += 1
+            rev = ev["human_review"]
+            if rev.get("verified") and rev.get("direction") in ("upstairs", "diagonal_upstairs"):
+                up_cnt += 1
+                upstairs_confirmed += 1
+
+        rows.append(
+            HeatmapRowSchema(
+                date=d,
+                total_events=len(evs),
+                upstairs_count=up_cnt,
+                cells=[
+                    HeatmapCellSchema(
+                        hour=h,
+                        label=f"{h:02d}:00",
+                        count=int(cells_map[h]["count"]),
+                        max_delta_db=round(float(cells_map[h]["max_delta"]), 1),
+                    )
+                    for h in hour_order
+                ],
+            )
+        )
+
+    peak_h = max(hour_totals.items(), key=lambda kv: kv[1])[0] if total_events > 0 else 23
+    cor_count = sum(1 for c in all_corroborations if c["log_date"] in selected_date_set) if selected_date_set else len(all_corroborations)
+
+    return MultiDayHeatmapResponse(
+        days_requested=days,
+        active_days=len(sorted_dates),
+        total_events=total_events,
+        upstairs_confirmed_count=upstairs_confirmed,
+        corroboration_count=cor_count,
+        peak_hour_label=f"{peak_h:02d}:00–{(peak_h + 1) % 24:02d}:00",
+        hours_order=hour_order,
+        rows=rows,
+    )
+
+
+@api_router.get("/analytics/heatmap")
+def get_multiday_heatmap(
+    state: StateDep,
+    days: Annotated[int, Query(ge=3, le=60)] = 14,
+) -> MultiDayHeatmapResponse:
+    """Return multi-day Date x Hour recurrence matrix for long-term evidence visualization."""
+    return _build_multiday_heatmap(state, days=days)
+
+
+@api_router.get("/reports/summary")
+def get_multiday_summary(
+    state: StateDep,
+    days: Annotated[int, Query(ge=3, le=60)] = 14,
+) -> MultiDaySummaryResponse:
+    """Generate a concise, PII-safe one-page Markdown recurrence summary for property/12345/mediation."""
+    hm = _build_multiday_heatmap(state, days=days)
+    dates = [r.date for r in hm.rows]
+    date_range = f"{dates[-1]} 至 {dates[0]}" if dates else "暂无记录"
+    corroborations = [
+        c for c in state.store.list_corroboration_logs()
+        if not dates or c["log_date"] in set(dates)
+    ]
+
+    lines = [
+        f"# 室内夜间噪声长期复现汇总摘要（最近 {days} 天窗口）",
+        "",
+        "> 声明：本摘要基于室内被动声学监测记录自动汇总，所有电平指标均为相对动态基线增量（非 CMA 法定声级计读数），已自动遮蔽敏感信息，原始无损 FLAC 与 SHA-256 哈希链留存本地可供依法核验。",
+        "",
+        "## 一、核心统计结论",
+        f"- **统计区间**：{date_range}（有效监测记录 {hm.active_days} 天）",
+        f"- **累计触发异常噪声**：{hm.total_events} 次（其中人工复核指向正楼上/斜楼上：{hm.upstairs_confirmed_count} 次）",
+        f"- **最高发扰民时段**：{hm.peak_hour_label}",
+        f"- **外部沟通与互证留痕**：{len(corroborations)} 次",
+        "",
+        "## 二、逐日复现明细",
+        "| 日期 | 触发次数 | 确认楼上次数 | 主要高发小时 |",
+        "| --- | ---: | ---: | --- |",
+    ]
+    for r in hm.rows:
+        top_hours = sorted((c for c in r.cells if c.count > 0), key=lambda c: -c.count)[:3]
+        h_str = "、".join(f"{c.label}({c.count}次)" for c in top_hours) if top_hours else "-"
+        lines.append(f"| {r.date} | {r.total_events} | {r.upstairs_count} | {h_str} |")
+
+    if corroborations:
+        lines.extend(["", "## 三、前置劝阻与外部互证记录"])
+        for c in corroborations:
+            safe_sum = redact_text(c["summary"])
+            ref = f"（编号：{c['reference_code']}）" if c["reference_code"] else ""
+            lines.append(f"- `{c['logged_at'][:16]}` [{c['category']}]{ref}：{safe_sum}")
+
+    return MultiDaySummaryResponse(days=days, date_range=date_range, markdown="\n".join(lines) + "\n")
 
 
 def create_app(

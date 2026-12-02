@@ -66,7 +66,7 @@ def _make_store(tmp_path: Path, node_id: str = "test_node", location: str = "roo
 def test_all_tiered_profiles_load_validly() -> None:
     profiles_dir = Path(__file__).resolve().parent.parent / "config" / "profiles"
     yamls = sorted(profiles_dir.glob("*.yaml"))
-    assert len(yamls) == 4
+    assert len(yamls) == 5
     for p in yamls:
         cfg = load_config(p)
         assert cfg.audio.sample_rate == 48000
@@ -76,9 +76,30 @@ def test_all_tiered_profiles_load_validly() -> None:
     assert headset.node.calibrated is False
     assert headset.dsp.low_band_hz == (80.0, 220.0)
 
+    high_recall = load_config(profiles_dir / "tier0_high_recall_headset.yaml")
+    assert high_recall.trigger.low_delta_db == 8.5
+    assert high_recall.trigger.min_active_sec == 0.5
+
     tier2 = load_config(profiles_dir / "tier2_calibrated_measurement.yaml")
     assert tier2.node.calibrated is True
     assert tier2.node.to_spl_db(-40.0) == 80.0
+
+
+def test_psychoacoustic_bass_enhancement_keeps_speech_attenuated() -> None:
+    from ham.desensitize import desensitize_audio_pcm
+
+    sr = 16000
+    t = np.arange(sr * 2, dtype=np.float64) / float(sr)
+    speech_only = (0.25 * np.sin(2.0 * np.pi * 1200.0 * t)).astype(np.float32)
+    out_speech, speech_gain = desensitize_audio_pcm(speech_only, sr, cutoff_hz=250.0, normalize=True, enhance_bass=True)
+    # Pure speech-band signal must still be attenuated heavily (>50 dB) and NOT boosted by normalize
+    assert speech_gain == 0.0
+    assert rms_dbfs(out_speech) < rms_dbfs(speech_only) - 50.0
+
+    quiet_thump = (0.02 * np.sin(2.0 * np.pi * 95.0 * t)).astype(np.float32)
+    out_thump, gain_db = desensitize_audio_pcm(quiet_thump, sr, cutoff_hz=250.0, normalize=True, enhance_bass=True)
+    assert gain_db > 10.0
+    assert rms_dbfs(out_thump) > rms_dbfs(quiet_thump) + 10.0
 
 
 def test_probe_mic_recommends_narrow_low_band_on_sublow_hum() -> None:
@@ -108,6 +129,30 @@ def test_probe_mic_recommends_narrow_low_band_on_sublow_hum() -> None:
     assert rec_flat["low_band_hz"] == [20.0, 180.0]
     assert rec_flat["low_min_dbfs"] == -54.5
     assert rec_flat["recommended_profile"] == "config/default.yaml"
+
+
+def test_apply_probe_config_to_yaml_preserves_comments_and_creates_backup(tmp_path: Path) -> None:
+    from scripts.probe_mic import apply_probe_config_to_yaml
+
+    src_yaml = Path(__file__).resolve().parent.parent / "config" / "default.yaml"
+    dst_yaml = tmp_path / "custom.yaml"
+    dst_yaml.write_text(src_yaml.read_text(encoding="utf-8"), encoding="utf-8")
+
+    rec = {
+        "sub_low_hum_detected": True,
+        "low_band_hz": [80.0, 220.0],
+        "low_min_dbfs": -56.2,
+        "high_min_dbfs": -61.3,
+    }
+    changes = apply_probe_config_to_yaml(dst_yaml, rec)
+    assert len(changes) == 3
+    assert dst_yaml.with_suffix(".yaml.bak").exists()
+    updated_text = dst_yaml.read_text(encoding="utf-8")
+    assert "# 低频撞击带" in updated_text
+    loaded = load_config(dst_yaml)
+    assert loaded.dsp.low_band_hz == (80.0, 220.0)
+    assert loaded.trigger.low_min_dbfs == -56.2
+    assert loaded.trigger.high_min_dbfs == -61.3
 
 
 def test_hash_chain_verification_and_deletion_detection(tmp_path: Path) -> None:

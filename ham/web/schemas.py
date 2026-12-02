@@ -64,6 +64,19 @@ class ReviewUpdateRequest(BaseModel):
     notes: str = Field(default="", max_length=1000)
 
 
+class BatchReviewRequest(BaseModel):
+    event_ids: list[str] = Field(min_length=1, max_length=500)
+    verified: bool = True
+    label: Optional[str] = Field(default=None, max_length=64)
+    direction: Optional[str] = Field(default=None, max_length=64)
+    notes: Optional[str] = Field(default=None, max_length=1000)
+
+
+class BatchReviewResponse(BaseModel):
+    updated_count: int
+    missing_ids: list[str]
+
+
 class CorroborationCreateRequest(BaseModel):
     category: CorroborationCategory
     summary: str = Field(min_length=1, max_length=1000)
@@ -139,6 +152,7 @@ class WaveformResponse(BaseModel):
     event_id: str
     sample_rate: int
     duration_sec: float
+    trigger_offset_sec: float = 0.0
     buckets: int
     raw_peaks: list[float]
     low_energy: list[float]
@@ -241,3 +255,53 @@ class StorageCleanupResponse(BaseModel):
     purged_false_positive_events: int
     reclaimed_mb: float
     stats: StorageStatsResponse
+
+
+class MonitorPauseRequest(BaseModel):
+    minutes: int = Field(ge=0, le=240, description="0 表示立即恢复，>0 表示暂停录证分钟数")
+    reason: str = Field(default="临睡前本户免打扰", max_length=200)
+
+
+class MonitorStatusResponse(BaseModel):
+    heartbeat_status: str
+    heartbeat_timestamp: Optional[str] = None
+    blocks_processed: int = 0
+    low_baseline_dbfs: Optional[float] = None
+    high_baseline_dbfs: Optional[float] = None
+    period_max_low_delta_db: Optional[float] = None
+    period_max_high_delta_db: Optional[float] = None
+    near_miss_blocks: int = 0
+    is_paused: bool = False
+    paused_until: Optional[str] = None
+    pause_reason: str = ""
+
+
+class HeatmapCellSchema(BaseModel):
+    hour: int
+    label: str
+    count: int
+    max_delta_db: float
+
+
+class HeatmapRowSchema(BaseModel):
+    date: str
+    total_events: int
+    upstairs_count: int
+    cells: list[HeatmapCellSchema]
+
+
+class MultiDayHeatmapResponse(BaseModel):
+    days_requested: int
+    active_days: int
+    total_events: int
+    upstairs_confirmed_count: int
+    corroboration_count: int
+    peak_hour_label: str
+    hours_order: list[int]
+    rows: list[HeatmapRowSchema]
+
+
+class MultiDaySummaryResponse(BaseModel):
+    days: int
+    date_range: str
+    markdown: str

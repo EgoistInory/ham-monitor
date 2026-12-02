@@ -1,0 +1,49 @@
+# Tier 0D（高召回灵敏度模式 / 有线耳机麦）：适合楼上轻度脚步、拖椅等中小强度撞击易漏检场景
+# 设计思路：高召回采集 + Web 控制台批量复核 / 一键清理本户误报（解决“阈值高漏轻声、阈值低误报多”悖论）
+# 配套建议：
+#   1. 临睡前可在 Web 控制台点击「暂停录证 30 分钟」避开本户洗漱走动，躺下后再点「我已入睡 · 立即恢复」。
+#   2. 早间查看日报的「未触发准超标脉冲」与证据库批量复核栏，30 秒完成误报清理。
+
+node:
+  node_id: "tier0_high_recall_headset"
+  location_tag: "room_center"
+  calibrated: false
+  calibration_file: null
+
+audio:
+  sample_rate: 48000
+  channels: 1
+  block_duration_sec: 0.25
+  device: null                  # null 使用系统默认输入；macOS 3.5mm 耳机麦可传 --device "外置麦克风"
+  reconnect_interval_sec: 3.0
+
+schedule:
+  enabled: true
+  start_time: "22:30"
+  end_time: "07:00"
+
+dsp:
+  low_band_hz: [80.0, 220.0]    # 避开 3.5mm 模拟线控麦 20–80Hz 工频底噪
+  high_band_hz: [300.0, 4000.0]
+  baseline_window_sec: 120.0
+  baseline_quantile: 0.20
+  baseline_warmup_sec: 10.0
+
+trigger:
+  low_delta_db: 8.5             # 高召回低频增量（较平衡版下调 2.5 dB，捕捉较轻脚步/闷响）
+  low_min_dbfs: -58.0
+  high_delta_db: 11.5           # 高召回人声增量（捕捉隔墙中低音量说话/喧哗）
+  high_min_dbfs: -58.0
+  min_active_sec: 0.50          # 2 帧 (0.5s) 即可确认，避免漏掉单次短促重踏或重物落地
+  pre_roll_sec: 15.0
+  post_roll_sec: 10.0
+  max_event_sec: 300.0
+
+storage:
+  base_dir: "data"
+  evidence_dir: "data/evidence"
+  raw_dir: "data/raw"
+  db_path: "data/ham_events.sqlite3"
+  reports_dir: "data/reports"
+  raw_retention_days: 7
+  audio_format: "FLAC"

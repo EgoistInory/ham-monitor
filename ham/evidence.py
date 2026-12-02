@@ -522,6 +522,54 @@ class EvidenceStore:
 
         return record
 
+    def batch_update_human_review(
+        self,
+        event_ids: List[str],
+        verified: bool = True,
+        label: Optional[str] = None,
+        notes: Optional[str] = None,
+        direction: Optional[str] = None,
+    ) -> Tuple[int, List[str]]:
+        """Batch update human_review fields atomically without touching raw_evidence or hash chain."""
+        unique_ids = list(dict.fromkeys(eid for eid in event_ids if eid))
+        if not unique_ids:
+            return 0, []
+
+        updated_ids: List[str] = []
+        missing_ids: List[str] = []
+        with self._connect() as conn:
+            for eid in unique_ids:
+                fields = ["human_verified = ?", "human_label = ?"]
+                params: List[Any] = [int(bool(verified)), label]
+                if direction is not None:
+                    fields.append("human_direction = ?")
+                    params.append(direction)
+                if notes is not None:
+                    fields.append("human_notes = ?")
+                    params.append(notes)
+                params.append(eid)
+                cur = conn.execute(
+                    f"UPDATE events SET {', '.join(fields)} WHERE event_id = ?",
+                    tuple(params),
+                )
+                if cur.rowcount > 0:
+                    updated_ids.append(eid)
+                else:
+                    missing_ids.append(eid)
+
+        for eid in updated_ids:
+            record = self.get_event(eid)
+            if record is None:
+                continue
+            flac_path = Path(record["raw_evidence"]["file"])
+            json_path = flac_path.with_suffix(".json")
+            if json_path.exists():
+                sidecar = json.loads(json_path.read_text(encoding="utf-8"))
+                sidecar["human_review"] = record["human_review"]
+                json_path.write_text(json.dumps(sidecar, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        return len(updated_ids), missing_ids
+
     def add_corroboration_log(
         self,
         category: str,
@@ -692,6 +740,7 @@ class EvidenceStore:
                     f"- **值守起止**: `{monitor_stats.get('started_at', '-')}` → `{monitor_stats.get('ended_at', '-')}`",
                     f"- **实际采集音频**: {monitor_stats.get('audio_duration_sec', 0.0)} 秒（{monitor_stats.get('blocks_processed', 0)} 帧，读超时 {monitor_stats.get('read_timeouts', 0)} 次）",
                     f"- **麦克风链路状态**: `{monitor_stats.get('mic_health', 'UNKNOWN')}`（数字静音帧占比 {monitor_stats.get('silent_ratio_pct', 0.0)}%，末次动态底噪 {base_str}）",
+                    f"- **准超标脉冲 (Near-Miss)**: 累计 {monitor_stats.get('near_miss_sec', 0.0)} 秒（最大超基线增量 低频 +{monitor_stats.get('max_low_delta_db', 0.0):.1f} dB / 高频 +{monitor_stats.get('max_high_delta_db', 0.0):.1f} dB）",
                     "",
                 ]
             )

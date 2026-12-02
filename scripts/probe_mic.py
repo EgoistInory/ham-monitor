@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -109,6 +110,39 @@ def recommend_probe_config(stats: dict[str, dict[str, float]]) -> dict[str, obje
     }
 
 
+def apply_probe_config_to_yaml(config_path: Path, rec: dict[str, object]) -> list[tuple[str, str, str]]:
+    """Update YAML thresholds/low_band in place while preserving comments and formatting.
+
+    Returns a list of (key, old_value, new_value) diffs applied.
+    """
+    text = config_path.read_text(encoding="utf-8")
+    updates: list[tuple[str, str]] = [
+        ("low_min_dbfs", f"{float(rec['low_min_dbfs']):.1f}"),
+        ("high_min_dbfs", f"{float(rec['high_min_dbfs']):.1f}"),
+    ]
+    if rec.get("sub_low_hum_detected") and isinstance(rec.get("low_band_hz"), list):
+        lo, hi = rec["low_band_hz"]
+        updates.insert(0, ("low_band_hz", f"[{float(lo):.1f}, {float(hi):.1f}]"))
+
+    changes: list[tuple[str, str, str]] = []
+    new_text = text
+    for key, new_val in updates:
+        pattern = re.compile(rf"^(\s*{re.escape(key)}:\s*)([^\n#]+?)(\s*(?:#.*)?)$", re.MULTILINE)
+        match = pattern.search(new_text)
+        if not match:
+            continue
+        old_val = match.group(2).strip()
+        if old_val != new_val:
+            changes.append((key, old_val, new_val))
+            new_text = pattern.sub(rf"\g<1>{new_val}\g<3>", new_text, count=1)
+
+    if changes:
+        backup_path = config_path.with_suffix(config_path.suffix + ".bak")
+        backup_path.write_text(text, encoding="utf-8")
+        config_path.write_text(new_text, encoding="utf-8")
+    return changes
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ham-monitor 现场声学探针脚本")
     parser.add_argument("--list-devices", action="store_true", help="列出所有可用音频输入设备")
@@ -116,6 +150,13 @@ def main() -> int:
     parser.add_argument("--sample-rate", type=int, default=48000, help="采样率（默认 48000）")
     parser.add_argument("--device", default=None, help="指定输入设备索引或名称子串")
     parser.add_argument("--save-raw", action="store_true", help="将探针音频存至 data/raw/ 便于回听检查")
+    parser.add_argument(
+        "--apply-config",
+        type=Path,
+        default=None,
+        help="将实测建议阈值写入指定 YAML 配置（保留原注释并生成 .bak 备份，默认先确认再写）",
+    )
+    parser.add_argument("--yes", action="store_true", help="配合 --apply-config 跳过交互确认直接写入")
     args = parser.parse_args()
 
     if args.list_devices:
@@ -165,6 +206,26 @@ def main() -> int:
     print(f"  trigger.low_min_dbfs:  {rec['low_min_dbfs']}")
     print(f"  trigger.high_min_dbfs: {rec['high_min_dbfs']}")
     print("请将本次实测数据填入 docs/FIELD_TEST.md 留档。")
+
+    if args.apply_config is not None:
+        target_cfg = args.apply_config
+        if not target_cfg.exists():
+            print(f"[错误] 未找到目标配置文件: {target_cfg}")
+            return 1
+        proceed = args.yes
+        if not proceed:
+            ans = input(f"\n是否将上述建议值写入 {target_cfg}（将自动生成 .bak 备份）？[y/N]: ").strip().lower()
+            proceed = ans in ("y", "yes")
+        if proceed:
+            changes = apply_probe_config_to_yaml(target_cfg, rec)
+            if changes:
+                print(f"已更新 {target_cfg}（已备份至 {target_cfg}.bak）:")
+                for k, old_v, new_v in changes:
+                    print(f"  {k}: {old_v} -> {new_v}")
+            else:
+                print(f"{target_cfg} 中的参数与建议值一致，无需改动。")
+        else:
+            print("已取消写入配置文件。")
 
     if args.save_raw:
         import soundfile as sf

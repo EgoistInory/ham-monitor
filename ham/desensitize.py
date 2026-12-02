@@ -65,10 +65,62 @@ def sanitize_record(
     }
 
 
+def desensitize_audio_pcm(
+    samples: np.ndarray,
+    sample_rate: int,
+    cutoff_hz: float = 250.0,
+    normalize: bool = False,
+    enhance_bass: bool = False,
+) -> tuple[np.ndarray, float]:
+    """Apply strict zero-phase low-pass (<=cutoff_hz) to remove speech intelligibility.
+
+    Optional psychoacoustic bass enhancement (`enhance_bass=True`) synthesizes gentle
+    low-order harmonics *strictly from the already speech-free low-pass signal* so
+    floor impacts become clearly audible on small laptop/phone speakers without
+    reintroducing any vocal formants.
+    Returns `(float32_pcm, applied_gain_db)`.
+    """
+    nyquist = sample_rate / 2.0
+    if not (20.0 <= cutoff_hz < nyquist):
+        raise ValueError(f"cutoff_hz={cutoff_hz} out of valid range [20, {nyquist})")
+
+    # 8th-order Butterworth via zero-phase sosfiltfilt -> 96 dB/octave stopband roll-off
+    sos = butter(8, cutoff_hz, btype="lowpass", fs=sample_rate, output="sos")
+    filtered = sosfiltfilt(sos, np.asarray(samples, dtype=np.float64))
+
+    if enhance_bass and filtered.size > 0:
+        low_peak = float(np.max(np.abs(filtered)))
+        if low_peak > 1e-6:
+            # Missing-fundamental harmonic synthesis strictly from <=cutoff_hz signal
+            norm_low = filtered / low_peak
+            harm_raw = np.tanh(3.0 * norm_low) - norm_low
+            lo_h = min(180.0, nyquist * 0.4)
+            hi_h = min(550.0, nyquist - 20.0)
+            if hi_h > lo_h + 20.0:
+                sos_h = butter(4, (lo_h, hi_h), btype="bandpass", fs=sample_rate, output="sos")
+                harm = sosfiltfilt(sos_h, harm_raw) * low_peak
+                filtered = filtered + 0.35 * harm
+
+    gain_db = 0.0
+    if normalize and filtered.size > 0:
+        peak = float(np.max(np.abs(filtered)))
+        rms = float(np.sqrt(np.mean(np.square(filtered))))
+        # Only boost when genuine low-frequency content exists (rms > -72 dBFS)
+        if peak > 1e-4 and rms > 2.5e-4:
+            # Target -3 dBFS (0.7079), capped at +24 dB so silent floor isn't blown up
+            gain = min(15.8489, max(1.0, 0.7079 / peak))
+            gain_db = float(20.0 * np.log10(gain))
+            filtered = filtered * gain
+
+    out_pcm = np.clip(filtered, -0.98, 0.98).astype(np.float32)
+    return out_pcm, round(gain_db, 1)
+
+
 def export_lowpass_desensitized_audio(
     input_flac: Path,
     output_flac: Path,
     cutoff_hz: float = 250.0,
+    enhance_bass: bool = False,
 ) -> Path:
     """Create a speech-unintelligible low-pass (<250 Hz) FLAC copy for external sharing.
 
@@ -80,14 +132,13 @@ def export_lowpass_desensitized_audio(
     if samples.ndim > 1:
         samples = samples[:, 0]
 
-    nyquist = sr / 2.0
-    if not (20.0 <= cutoff_hz < nyquist):
-        raise ValueError(f"cutoff_hz={cutoff_hz} out of valid range [20, {nyquist})")
-
-    # 8th-order Butterworth via zero-phase sosfiltfilt -> 96 dB/octave stopband roll-off
-    sos = butter(8, cutoff_hz, btype="lowpass", fs=sr, output="sos")
-    filtered = sosfiltfilt(sos, samples)
-    filtered = np.clip(filtered, -1.0, 1.0).astype(np.float32)
+    filtered, _ = desensitize_audio_pcm(
+        samples,
+        sr,
+        cutoff_hz=cutoff_hz,
+        normalize=False,
+        enhance_bass=enhance_bass,
+    )
 
     output_flac.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(output_flac), filtered, sr, format="FLAC", subtype="PCM_16")

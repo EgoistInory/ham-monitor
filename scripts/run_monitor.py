@@ -87,11 +87,15 @@ def _active_caffeinate() -> Iterator[None]:
                 proc.kill()
 
 
-def _write_standby_heartbeat(heartbeat_path: Path, node_id: str) -> None:
+def _write_standby_heartbeat(
+    heartbeat_path: Path,
+    node_id: str,
+    status: str = "standby_outside_schedule",
+) -> None:
     payload = {
         "timestamp": local_now().isoformat(timespec="seconds"),
         "node_id": node_id,
-        "status": "standby_outside_schedule",
+        "status": status,
         "blocks_processed": 0,
         "saved_events": 0,
         "low_baseline_dbfs": None,
@@ -117,6 +121,7 @@ def run_daemon_loop(
     ignore_schedule: bool = False,
     now_fn: Callable[[], datetime] = local_now,
     poll_interval_sec: float = 15.0,
+    retry_interval_sec: float = 30.0,
     max_sessions: Optional[int] = None,
     use_caffeinate: bool = True,
 ) -> int:
@@ -138,6 +143,13 @@ def run_daemon_loop(
         except (ValueError, OSError):
             pass
 
+    def _sleep_interruptible(seconds: float) -> None:
+        slept = 0.0
+        while slept < seconds and not stop_requested:
+            step = min(1.0, seconds - slept)
+            time.sleep(step)
+            slept += step
+
     sessions_completed = 0
     standby_logged = False
     while not stop_requested:
@@ -149,13 +161,9 @@ def run_daemon_loop(
                     cfg.schedule.start_time,
                     cfg.schedule.end_time,
                 )
-                _write_standby_heartbeat(heartbeat_path, cfg.node.node_id)
+                _write_standby_heartbeat(heartbeat_path, cfg.node.node_id, "standby_outside_schedule")
                 standby_logged = True
-            slept = 0.0
-            while slept < poll_interval_sec and not stop_requested:
-                step = min(1.0, poll_interval_sec - slept)
-                time.sleep(step)
-                slept += step
+            _sleep_interruptible(poll_interval_sec)
             continue
 
         standby_logged = False
@@ -167,13 +175,26 @@ def run_daemon_loop(
             ignore_schedule=ignore_schedule,
             sync_client=sync_client,
             heartbeat_path=heartbeat_path,
+            control_path=heartbeat_path.parent / "monitor_control.json",
         )
         start_date = now_fn().strftime("%Y-%m-%d")
-        if use_caffeinate:
-            with _active_caffeinate():
+        try:
+            if use_caffeinate:
+                with _active_caffeinate():
+                    saved = active_monitor.run(install_signals=False)
+            else:
                 saved = active_monitor.run(install_signals=False)
-        else:
-            saved = active_monitor.run(install_signals=False)
+        except Exception as exc:
+            active_monitor = None
+            log.error(
+                "音频采集启动或运行异常（常见原因：外置麦克风被拔出或未就绪）: %s；将在 %.0fs 后自动重试...",
+                exc,
+                retry_interval_sec,
+            )
+            _write_standby_heartbeat(heartbeat_path, cfg.node.node_id, "device_error_retrying")
+            _sleep_interruptible(retry_interval_sec)
+            continue
+
         end_date = now_fn().strftime("%Y-%m-%d")
         stats = active_monitor.last_run_stats
         active_monitor = None
@@ -271,6 +292,7 @@ def main() -> int:
         ignore_schedule=args.ignore_schedule,
         sync_client=sync_client,
         heartbeat_path=base_dir / "monitor_heartbeat.json",
+        control_path=base_dir / "monitor_control.json",
     )
 
     start_date = local_now().strftime("%Y-%m-%d")
