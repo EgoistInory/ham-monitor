@@ -1408,6 +1408,8 @@ function initUploadDefaultTime() {
   inp.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T23:00`;
 }
 
+let lastKnownSavedEvents = null;
+
 async function loadMonitorStatus() {
   try {
     const st = await apiFetch("/api/monitor/status");
@@ -1428,7 +1430,7 @@ async function loadMonitorStatus() {
       btnPause.classList.remove("hidden");
       btnResume.classList.add("hidden");
       const statusLabel = {
-        running: "夜间实时收音中",
+        running: "正常监测中（夜间实时收音）",
         standby_outside_schedule: "白天待机中（已释放麦克风）",
         device_error_retrying: "麦克风断开 · 自动重试中",
         stalled_no_audio: "音频流超时 · 自愈中",
@@ -1451,6 +1453,11 @@ async function loadMonitorStatus() {
       }
       meta.textContent = parts.length ? parts.join(" · ") : "等待 daemon 写入心跳";
     }
+
+    if (lastKnownSavedEvents !== null && st.saved_events > lastKnownSavedEvents) {
+      await Promise.all([loadOverview(), loadMultiDayHeatmap(), loadEvents()]);
+    }
+    lastKnownSavedEvents = st.saved_events;
   } catch {
     // Keep non-blocking
   }
@@ -1734,6 +1741,10 @@ function bindEvents() {
   $("btn-topbar-export").addEventListener("click", () => { switchTab("export"); triggerShareExport(); });
   $("btn-goto-evidence").addEventListener("click", () => switchTab("evidence"));
   $("btn-refresh-correlate").addEventListener("click", loadCorrelateAndConfig);
+  $("btn-refresh-now").addEventListener("click", async () => {
+    await refreshAll();
+    showToast("已刷新最新监测状态与存证列表", "success");
+  });
   $("btn-pause-30m").addEventListener("click", () => setMonitorPause(30));
   $("btn-resume-now").addEventListener("click", () => setMonitorPause(0));
   $("btn-copy-narrative").addEventListener("click", copyMultiDaySummary);
@@ -1774,6 +1785,9 @@ async function bootstrap() {
   } catch (err) {
     showToast(`初始化连接失败: ${err.message}`, "error");
   }
+  setInterval(() => {
+    if (!document.hidden) loadMonitorStatus();
+  }, 15000);
 }
 
 bootstrap();

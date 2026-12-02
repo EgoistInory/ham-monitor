@@ -266,6 +266,7 @@ class MonitorStatusResponse(BaseModel):
     heartbeat_status: str
     heartbeat_timestamp: Optional[str] = None
     blocks_processed: int = 0
+    saved_events: int = 0
     low_baseline_dbfs: Optional[float] = None
     high_baseline_dbfs: Optional[float] = None
     period_max_low_delta_db: Optional[float] = None

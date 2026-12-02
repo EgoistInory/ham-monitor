@@ -751,6 +751,7 @@ def _read_monitor_status(base_dir: Path) -> MonitorStatusResponse:
         heartbeat_status=str(hb.get("status") or "unknown"),
         heartbeat_timestamp=hb.get("timestamp"),
         blocks_processed=int(hb.get("blocks_processed") or 0),
+        saved_events=int(hb.get("saved_events") or 0),
         low_baseline_dbfs=hb.get("low_baseline_dbfs"),
         high_baseline_dbfs=hb.get("high_baseline_dbfs"),
         period_max_low_delta_db=hb.get("period_max_low_delta_db"),
@@ -954,7 +955,19 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def serve_index() -> HTMLResponse:
-        return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        try:
+            ver = int(
+                max(
+                    (STATIC_DIR / "app.js").stat().st_mtime,
+                    (STATIC_DIR / "styles.css").stat().st_mtime,
+                )
+            )
+            html = html.replace("/static/styles.css", f"/static/styles.css?v={ver}")
+            html = html.replace("/static/app.js", f"/static/app.js?v={ver}")
+        except OSError:
+            pass
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     return app
 
