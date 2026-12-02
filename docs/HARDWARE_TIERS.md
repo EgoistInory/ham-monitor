@@ -37,9 +37,9 @@
 
 ### 方案 0C：无内置麦主机（Mac mini / 台式机）+ 有线线控耳机麦（如 EarPods 应急）
 - **适用场景**：主机没有内置麦克风，临时插一根带线控麦的 3.5mm / USB-C 有线耳机即可当晚投入监测。
-- **核心频段避坑**：此类通信耳机麦在 `20–80 Hz` 普遍存在硬件高通滚降与 50Hz 工频/模拟接口底噪，直接套用默认 `20–180 Hz` 会稀释楼板撞击突刺。推荐使用专用配置 [tier0_wired_headset_mic.yaml](../config/profiles/tier0_wired_headset_mic.yaml)（将 `dsp.low_band_hz` 收窄至 `[80.0, 220.0]` 聚焦撞击谐波）：
+- **核心频段避坑**：此类通信耳机麦在 `20–80 Hz` 普遍存在硬件高通滚降与 50Hz 工频/模拟接口底噪，直接套用默认 `20–180 Hz` 会稀释楼板撞击突刺。推荐使用专用配置 [tier0_wired_headset_mic.yaml](../config/profiles/tier0_wired_headset_mic.yaml)（将 `dsp.low_band_hz` 收窄至 `[80.0, 220.0]`）；若楼上脚步/拖拽偏轻容易漏抓，可改用高召回模板 [tier0_high_recall_headset.yaml](../config/profiles/tier0_high_recall_headset.yaml)（`min_active_sec: 0.50` / `low_delta_db: 8.5`），搭配 Web 控制台的临睡免打扰暂停与批量复核清理：
   ```bash
-  caffeinate -is python scripts/run_monitor.py --config config/profiles/tier0_wired_headset_mic.yaml -v
+  python scripts/run_monitor.py --daemon --config config/profiles/tier0_wired_headset_mic.yaml -v
   ```
 - **摆放与系统建议**：
   - 将**线控模块（背面麦克风孔）**垫软布/折叠纸巾/海绵稳固放置并朝向房间/天花板；切勿让耳机线悬空晃动摩擦桌沿（听诊器效应），也不要压住播放/音量按键。

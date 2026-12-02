@@ -82,10 +82,10 @@ python scripts/run_web.py --demo --port 8765
 
 ## 核心特性
 
-- **双流分离与无损留证**：原始 PCM 经 15 秒环形缓冲直接写为单声道无损 `FLAC`（零滤波、零修改）；所有双频带滤波（`20–180 Hz` 低频撞击 / `300–4000 Hz` 人声）与 20% 分位数动态基线仅在隔离分析副本中运行。
+- **双流分离与无损留证**：原始 PCM 经 15 秒环形缓冲直接写为单声道无损 `FLAC`（零滤波、零修改）；所有双频带滤波（默认 `20–180 Hz` / 耳机麦避工频 `80–220 Hz` 与 `300–4000 Hz` 人声）与 20% 分位数动态基线仅在隔离分析副本中运行；内置 10 秒回调断流看门狗、拔麦自动重试、5 分钟心跳、`Near-Miss` 准超标遥测与早报运行健康审计。
 - **防篡改哈希链 + 外部互证台账**：SQLite 严格隔离 `raw_evidence` / `algo_metrics` / `human_review`，每条事件写入 `SHA-256` 与链式 `chain_hash`，支持导出零音频 `TIMESTAMP_MANIFEST.txt` 供 OpenTimestamps 锚定存在时间。
-- **隐私安全一键导出**：自动清除本机绝对路径，正则遮蔽备注中的手机号与房号，支持附带 8 阶零相位 `≤250 Hz` 低通撞击音频。
-- **零构建依赖本地 Web 管理台（`v0.3`）**：FastAPI + 原生 ES Module 档案级工作台（默认仅监听 `127.0.0.1:8765`），内置 4 格聚焦指标带、SVG 频段环图、24 小时夜间高发分布图、右侧滑出存证检验抽屉、HTTP `206` 点击波形寻址示波器、默认脱敏试听器、`Ctrl+K` 快捷命令面板及日间卷宗纸 / 深夜森林暗色双主题。
+- **隐私安全脱敏与心理声学试听**：自动清除本机绝对路径，正则遮蔽备注中的手机号与房号；8 阶零相位 `≤250 Hz` 低通彻底剥离清晰人声对话，Web 预览同步提供安全响度归一化与心理声学低频谐波增强，小喇叭也能听清楼板撞击节奏。
+- **零构建依赖本地 Web 管理台（`v0.4`）**：FastAPI + 原生 ES Module 档案级工作台（默认仅监听 `127.0.0.1:8765`），内置 4 格聚焦指标带、**临睡前免打扰门控（一键暂停录证 30 分钟 / 立即恢复）**、**多日夜间复现热力图（Date × 时段矩阵）与一页纸维权摘要**、**双轨共享进度条无缝 A/B 切换播放器（`Space/M/T/J/K` 分诊快捷键 + 触发点直达）**、**勾选批量复核与一键误报清理**、`Ctrl+K` 快捷命令面板及日间卷宗纸 / 深夜森林暗色双主题。
 
 ---
 
@@ -115,16 +115,16 @@ pip install -r requirements.txt
 python scripts/run_web.py --demo
 # 浏览器打开 http://127.0.0.1:8765 （按 Ctrl+K 呼出快捷命令面板；若 8765 被占用可加 --port 8766）
 
-# 3. Day 1：检查麦克风并跑 60 秒现场声学探针（Mac mini 等无内置麦主机需先接外置/有线耳机麦并授权）
+# 3. Day 1：检查麦克风并跑 60 秒现场声学探针（可加 --apply-config 交互确认后半自动写配置并留 .bak 备份）
 python scripts/probe_mic.py --list-devices
-python scripts/probe_mic.py --duration 60
+python scripts/probe_mic.py --duration 60 --apply-config config/profiles/tier0_wired_headset_mic.yaml
 
 # 4. Day 2：前台试运行监测主循环（忽略夜间时间窗，Ctrl+C 优雅落盘）
 python scripts/run_monitor.py --ignore-schedule
-# 若使用 Mac mini/台式机 + 有线线控耳机麦（如 EarPods），推荐改用低频避工频模板（配合 caffeinate 防休眠，锁屏/关屏不断采）：
-caffeinate -is python scripts/run_monitor.py --config config/profiles/tier0_wired_headset_mic.yaml -v
+# 若楼上脚步/拖拽偏轻，可使用高召回模板（搭配 Web 控制台批量复核与临睡免打扰门控）：
+python scripts/run_monitor.py --daemon --config config/profiles/tier0_high_recall_headset.yaml -v
 
-# 5. Day 3：长期夜间无人值守（macOS 推荐在已授权的终端运行 --daemon 昼伏夜出模式，避开 launchd TCC 静默静音）
+# 5. Day 3：长期夜间无人值守（macOS 推荐在已授权的终端运行 --daemon 昼伏夜出模式，内置拔麦自愈与避开 launchd TCC 静默静音）
 python scripts/run_monitor.py --daemon --config config/profiles/tier0_wired_headset_mic.yaml -v
 # （如环境已确认 launchd 不被 macOS 静音拦截，也可使用：bash deploy/install_launchd.sh）
 

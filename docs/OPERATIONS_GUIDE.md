@@ -52,9 +52,12 @@ python scripts/probe_mic.py --list-devices
 
 # 录制 60 秒（前 20 秒保持绝对安静，后半段可轻敲墙体/天花板或模拟人声）
 python scripts/probe_mic.py --duration 60 --save-raw
+
+# 进阶：探针完成后先预览建议值，经交互确认 [y/N] 自动写入目标 YAML（保留中文注释并生成 .bak 备份）
+python scripts/probe_mic.py --duration 60 --apply-config config/profiles/tier0_wired_headset_mic.yaml
 ```
-1. 将控制台输出的 `20–80 Hz`、`80–180 Hz`、`300–4000 Hz` 底噪（P20）与突刺增量记入 `docs/FIELD_TEST.md`。
-2. 参考脚本末尾打印的建议值，微调 `config/default.yaml` 中的 `trigger.low_min_dbfs` 与 `trigger.high_min_dbfs`。
+1. 脚本会自动诊断 `20–80 Hz` 相对 `80–180 Hz` 是否存在工频/通信麦底噪抬升（高出 `≥4 dB` 时自动建议收窄 `dsp.low_band_hz` 至 `[80.0, 220.0]`），建议将实测数据记入 `docs/FIELD_TEST.md`。
+2. 既可手动抄写建议值，也可通过 `--apply-config <yaml>` 在人工确认后自动更新 `low_band_hz`、`low_min_dbfs` 与 `high_min_dbfs`（加 `--yes` 可跳过确认）。
 3. 试听 `data/raw/probe_*.flac`，确认没有电流啸叫、爆音或被系统降噪吞掉低频。
 
 ---
@@ -79,9 +82,13 @@ caffeinate -is python scripts/run_monitor.py --config config/profiles/tier0_wire
 ```bash
 # 在终端常驻运行（白天 07:00–22:30 自动释放麦克风与防休眠，每晚 22:30 自动开麦并拉起 caffeinate -ims）
 python scripts/run_monitor.py --daemon --config config/profiles/tier0_wired_headset_mic.yaml --device "外置麦克风" -v
+
+# 若楼上脚步/拖拽声音偏轻容易漏抓，可切换高召回灵敏度模板（配合 Web 端批量复核消化本户误报）：
+python scripts/run_monitor.py --daemon --config config/profiles/tier0_high_recall_headset.yaml --device "外置麦克风" -v
 ```
 - **白天（`07:00–22:30`）**：自动关闭音频流与 `caffeinate`，黄色麦克风指示灯熄灭，不阻止系统待机，心跳文件标为 `standby_outside_schedule`；
-- **夜间（`22:30–07:00`）**：自动开启麦克风与 `caffeinate -ims` 防系统/磁盘休眠，100% 继承终端权限零弹窗，次日 `07:00` 自动落盘生成日报并切回白天待机。
+- **夜间（`22:30–07:00`）**：自动开启麦克风与 `caffeinate -ims` 防系统/磁盘休眠，100% 继承终端权限零弹窗，内置 **10 秒断流自愈看门狗**与**拔麦每 30 秒重试自愈（`device_error_retrying`）**，次日 `07:00` 自动落盘生成含 `运行健康审计` 的日报并切回白天待机；
+- **临睡前免打扰门控**：如果 `22:30` 已开始值守但你还在洗漱/活动，可在 Web 控制台总览顶部点击**「临睡免打扰 · 暂停 30 分钟」**（暂停期间持续更新底噪但不落盘误报，躺下后点**「我已入睡 · 立即恢复录证」**即可无缝恢复）。
 
 ### macOS `launchd` 定时任务（仅限已验证不被 TCC 静音拦截的环境）
 ```bash
@@ -100,14 +107,19 @@ bash deploy/install_launchd.sh config/profiles/tier0_wired_headset_mic.yaml
 
 ## 4. 每日早间 2 分钟维护 SOP
 
-> **可视化控制台快捷操作**：可直接启动本地 Web 工作台在浏览器中完成复核、试听、外部互证与脱敏导出（默认仅绑定 `127.0.0.1`，不对外暴露）：
+> **可视化控制台极速分诊（推荐）**：启动本地 Web 工作台（默认仅绑定 `127.0.0.1`，若 8765 被占用可加 `--port 8766`）：
 > ```bash
 > python scripts/run_web.py          # 正式证据库 (http://127.0.0.1:8765)
 > python scripts/run_web.py --demo   # 隔离演示沙箱（预置合成样本）
 > ```
+> - **无缝 A/B 试听与触发点直达**：默认播放的 `≤250 Hz` 脱敏轨已自动启用安全响度归一化与心理声学低频谐波增强；切换「本地原件」时**共享进度条无缝衔接不断流**；点击波形虚线或**「跳至触发点」**直接跳过前 15 秒安静预录。
+> - **键盘极速分诊**：在证据库或抽屉按 `Space` 播放/暂停、`M` 无缝切脱敏/原件、`T` 跳至触发点、`J / K` 切换上下条记录。
+> - **批量复核与误报回收**：在证据库左侧勾选多条（或点 `全选 / 仅待复核`）→ 一键**「标为本户自噪 / 窗外环境 / 楼上待细化」**，或单条点击**「标记本户自噪并下一条 →」**；随后在「存储配额与空间管家」一键清理已核误报音频即可释放空间且不破坏哈希链。
+> - **跨天举证总览**：总览页内置**多日夜间复现热力图（Date × 时段矩阵）**，点击**「复制一页纸维权摘要」**即可直接粘贴提交物业/社区/12345。
+>
 > 如习惯纯命令行维护，可按以下步骤执行：
 
-1. **查看早间日报**：打开 `data/reports/YYYY-MM-DD_report.md`，扫一眼昨夜触发次数、时段分布与频段特征。
+1. **查看早间日报与健康审计**：打开 `data/reports/YYYY-MM-DD_report.md`，核对昨夜触发次数以及 `## 运行健康审计` 中的**实际采集秒数、麦克风链路状态（`OK` / `SILENT_OR_MUTED`）与 `Near-Miss` 准超标脉冲**（若 0 事件但准超标峰值逼近阈值，说明可切换高召回模板或微降阈值）。
 2. **抽听并人工复核打标**（仅更新 `human_review`，绝不破坏原始证据哈希）：
    ```bash
    python scripts/review_event.py \
@@ -154,9 +166,10 @@ python scripts/export_share.py --date 2026-11-25 --include-lowpass-audio
 
 | 现象 | 常见原因 | 排查与解决方法 |
 | --- | --- | --- |
-| 整晚 0 触发（但实际很吵） | `low_min_dbfs` / `high_min_dbfs` 设得太高，或系统开启了语音降噪 | 重跑 `probe_mic.py` 检查真实底噪，下调阈值 5–8 dB 并确认系统降噪已关闭 |
-| 误报过多（空调/风声频触发） | `low_delta_db` 偏低或设备靠近空调/风扇 | 将 `low_delta_db` 提高至 `14–16 dB`，或将 `min_active_sec` 提高至 `1.0s` |
-| 音频流中途断开 | USB 麦松动或系统短暂休眠 | `SoundDeviceAudioSource` 已内置每 3 秒自动重连；检查 `launchd_stderr.log` 并确认启用 `caffeinate -is` |
+| 整晚 0 触发（但实际很吵 / 轻脚步漏抓） | 阈值偏高、`min_active_sec` 过长、系统开了语音降噪，或 `launchd` 被 TCC 静音 | 先看日报 `运行健康审计` 与 `data/monitor.log`：若 `mic_health=SILENT_OR_MUTED` 改用终端 `--daemon`；若 `Near-Miss` 准超标峰值逼近阈值，可切换 `config/profiles/tier0_high_recall_headset.yaml`（`min_active_sec: 0.50` / `low_delta_db: 8.5`） |
+| 误报过多（临睡前本户走动 / 空调声） | 22:30 开录时本户尚未入睡，或 `low_delta_db` 偏低 | 睡前在 Web 控制台点「临睡免打扰 · 暂停 30 分钟」；已产生的误报用证据库批量勾选「标为本户自噪」+「空间管家」一键清理 |
+| 脱敏试听（≤250 Hz）感觉声音太小 | 小喇叭低频滚降与人耳低频不敏感 | Web 控制台默认已开启安全响度归一化 + 心理声学低频谐波增强；可先点「跳至触发点」跳过前 15s 预录，并按 `M` 键在当前秒数无缝 A/B 对比原件 |
+| 音频流中途断开或耳麦被误拔 | USB/3.5mm 麦松动、忘插或系统休眠 | `SoundDeviceAudioSource` 内置 10s 回调断流看门狗与 3s 重连；`--daemon` 遇拔麦会写 `device_error_retrying` 并每 30s 自动重试，插回即恢复 |
 | 担心硬盘写满 | 仅命中事件写无损 FLAC（每分钟约 2–3 MB）；`raw/` 与 `exports/` 超 7 天自动清理；并内置 `max_evidence_mb`（5GB）/ `max_daily_evidence_mb`（500MB）/ `min_free_disk_mb`（1GB）三重熔断 | 在 Web 控制台「存储配额与空间管家」一键清理衍生包或已复核的本户/街噪误报音频，每月异地只读备份一次 `data/evidence/` 与 SQLite |
 | `probe_mic.py --list-devices` 列表为空 | 主机无内置麦克风（如 Mac mini / 台式机），或未插妥/未授予系统麦克风权限 | 插入 3.5mm/USB 麦并在「系统设置 → 声音 → 输入」确认可见，且在「隐私与安全性 → 麦克风」允许终端访问 |
 | 有线耳机麦 20–80Hz 底噪过高 | 3.5mm 模拟线控麦存在极低频滚降与工频底噪 | 改用 `config/profiles/tier0_wired_headset_mic.yaml`（`low_band_hz: [80.0, 220.0]`），并确认输入音量未拉满（75%–90%） |
