@@ -101,7 +101,19 @@ bash deploy/install_launchd.sh config/profiles/tier0_wired_headset_mic.yaml
 - 每天 **22:30** 通过 `/usr/bin/caffeinate -ims` 自动拉起监测，次日 **07:00** 自动退出并生成日报；
 - **首次务必核验**：启动 30 秒后查看 `data/launchd_stderr.log` 与 `data/monitor_heartbeat.json`，若出现 `pure digital silence (<= -199 dBFS)` 或 `zero_block_streak` 持续增长，说明被 macOS TCC 静默拦截，请卸载 `launchd` 并改用上方 `--daemon` 模式；
 - 日志查看：`tail -f data/launchd_stderr.log`；
-- 卸载定时任务：`launchctl unload ~/Library/LaunchAgents/com.ham.monitor.plist`。
+- **彻底卸载与清理定时任务（停用项目 / 切换回 `--daemon` 时）**：
+  ```bash
+  # 1. 从当前用户 launchd 会话注销定时任务（兼容新旧 macOS）
+  launchctl bootout "gui/$(id -u)/com.ham.monitor" 2>/dev/null \
+    || launchctl unload ~/Library/LaunchAgents/com.ham.monitor.plist 2>/dev/null || true
+
+  # 2. 删除用户级 LaunchAgent 配置文件，防止重启后再次被系统拉起
+  rm -f ~/Library/LaunchAgents/com.ham.monitor.plist
+
+  # 3. 验证已彻底移除（预期输出「已清理完毕」）
+  launchctl list | grep ham || echo "已清理完毕"
+  ```
+  > 注：清理 `launchd` 仅移除后台定时调度，**不会删除**已采集的历史证据与日报（`data/evidence/`、`data/ham_events.sqlite3`、`data/reports/`）；如需彻底清场，可按需手动删除项目目录或其中的 `data/`、`.venv/`。
 
 ---
 
