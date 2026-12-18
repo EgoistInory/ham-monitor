@@ -126,7 +126,7 @@ python scripts/run_monitor.py --daemon --config config/profiles/tier0_high_recal
 
 # 5. Day 3：长期夜间无人值守（macOS 推荐在已授权的终端运行 --daemon 昼伏夜出模式，内置拔麦自愈与避开 launchd TCC 静默静音）
 python scripts/run_monitor.py --daemon --config config/profiles/tier0_wired_headset_mic.yaml -v
-# （如环境已确认 launchd 不被 macOS 静音拦截，也可使用：bash deploy/install_launchd.sh）
+# （如环境已确认 launchd 不被 macOS 静音拦截，也可使用：bash deploy/install_launchd.sh；停用清理：bash deploy/uninstall_launchd.sh）
 
 # 6. 启动正式本地管理台（连接 config/default.yaml 对应的正式证据库）
 python scripts/run_web.py
